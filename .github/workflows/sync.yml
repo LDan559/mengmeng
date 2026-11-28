@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       max_books:
-        description: "本次同步小说本数上限 (默认 50000 本)"
+        description: "本次同步小说本数上限 (默认 60000 本)"
         required: false
-        default: "50000"
+        default: "60000"
       concurrency:
         description: "并发下载线程数 (建议 8-16 线程)"
         required: false
@@ -124,6 +124,9 @@ jobs:
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
+          # 安全清理历史未压缩的超大 jsonl 文件，防止突破 GitHub 100MB 限制
+          git rm --cached -f data/synced_index.jsonl 2>/dev/null || true
+          rm -f data/synced_index.jsonl 2>/dev/null || true
           git add data/
           if ! git diff --cached --quiet; then
             git commit -m "chore: 自动同步断点状态与索引数据 [skip ci]"
