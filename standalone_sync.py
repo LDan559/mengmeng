@@ -17,6 +17,7 @@ import sys
 import re
 import time
 import json
+import gzip
 import random
 import hashlib
 import base64
@@ -37,7 +38,7 @@ logging.basicConfig(
 logger = logging.getLogger("StandaloneCloudSync")
 
 CHECKPOINT_FILE = os.environ.get("SYNC_CHECKPOINT_FILE", "data/sync_checkpoint.json")
-INDEX_FILE = os.environ.get("SYNC_INDEX_FILE", "data/synced_index.jsonl")
+INDEX_FILE = os.environ.get("SYNC_INDEX_FILE", "data/synced_index.jsonl.gz")
 FAILED_FILE = os.environ.get("SYNC_FAILED_FILE", "data/failed_books.jsonl")
 
 # 默认配置（支持通过环境变量或 Secrets 动态传入，代码中不包含任何敏感明文）
@@ -660,11 +661,41 @@ class SyncCheckpointManager:
 
 
 class IndexRecorder:
-    """实时索引记录器 (追加写入 JSONL 文件)"""
+    """实时索引记录器 (支持追加写入 .jsonl.gz 与自动兼容历史 .jsonl 文件)"""
     def __init__(self, index_path: str = INDEX_FILE):
         self.index_path = index_path
         self._lock = threading.Lock()
         os.makedirs(os.path.dirname(os.path.abspath(self.index_path)), exist_ok=True)
+        self._auto_migrate_legacy()
+
+    def _auto_migrate_legacy(self):
+        """如果存在旧版未压缩的 .jsonl 大文件，自动将其压缩升级为 .jsonl.gz 并安全清理旧文件"""
+        if not self.index_path.endswith(".gz"):
+            return
+        legacy_path = self.index_path[:-3]
+        if os.path.exists(legacy_path) and os.path.getsize(legacy_path) > 0:
+            try:
+                legacy_size_mb = os.path.getsize(legacy_path) / (1024 * 1024)
+                logger.info(f"检测到历史未压缩索引文件: {legacy_path} ({legacy_size_mb:.2f} MB)")
+                logger.info("正在执行 Gzip 极速压缩升级...")
+                
+                tmp_gz = self.index_path + ".tmp"
+                with open(legacy_path, "r", encoding="utf-8", errors="ignore") as in_f, \
+                     gzip.open(tmp_gz, "wt", encoding="utf-8") as out_gf:
+                    for line in in_f:
+                        line_s = line.strip()
+                        if line_s:
+                            out_gf.write(line_s + "\n")
+                
+                if os.path.exists(tmp_gz):
+                    if os.path.exists(self.index_path):
+                        os.remove(self.index_path)
+                    os.replace(tmp_gz, self.index_path)
+                    os.remove(legacy_path)
+                    new_size_mb = os.path.getsize(self.index_path) / (1024 * 1024)
+                    logger.info(f"Gzip 压缩升级完毕！体积从 {legacy_size_mb:.2f} MB 极速缩减至 {new_size_mb:.2f} MB，原文件已清理。")
+            except Exception as e:
+                logger.warning(f"历史索引自动压缩迁移失败: {e}")
 
     def record(self, title: str, fid: str, format_type: str = "txt", path: str = ""):
         payload = {
@@ -677,16 +708,30 @@ class IndexRecorder:
             payload["path"] = path
         line = json.dumps(payload, ensure_ascii=False) + "\n"
         with self._lock:
-            with open(self.index_path, "a", encoding="utf-8") as f:
-                f.write(line)
+            if self.index_path.endswith(".gz"):
+                with gzip.open(self.index_path, "at", encoding="utf-8") as f:
+                    f.write(line)
+            else:
+                with open(self.index_path, "a", encoding="utf-8") as f:
+                    f.write(line)
 
     def load_synced_records(self) -> tuple[set, set]:
         """从历史索引台账加载已成功同步的文件路径集合与书名集合"""
         paths = set()
         titles = set()
+        
+        target_files = []
         if os.path.exists(self.index_path):
+            target_files.append(self.index_path)
+        legacy_path = self.index_path[:-3] if self.index_path.endswith(".gz") else (self.index_path + ".gz")
+        if os.path.exists(legacy_path):
+            target_files.append(legacy_path)
+
+        for f_path in target_files:
             try:
-                with open(self.index_path, "r", encoding="utf-8") as f:
+                is_gz = f_path.endswith(".gz")
+                opener = gzip.open(f_path, "rt", encoding="utf-8", errors="ignore") if is_gz else open(f_path, "r", encoding="utf-8", errors="ignore")
+                with opener as f:
                     for line in f:
                         line = line.strip()
                         if line:
@@ -701,7 +746,7 @@ class IndexRecorder:
                             except Exception:
                                 pass
             except Exception as e:
-                logger.warning(f"读取历史已同步索引台账失败: {e}")
+                logger.warning(f"读取历史索引台账 ({f_path}) 异常: {e}")
         return paths, titles
 
     def load_synced_titles(self) -> set:
