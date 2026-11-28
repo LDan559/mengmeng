@@ -27,7 +27,7 @@ import queue
 import threading
 import collections
 from datetime import datetime, timezone
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urlparse, urlunparse, quote
 import requests
 
 logging.basicConfig(
@@ -38,7 +38,8 @@ logging.basicConfig(
 logger = logging.getLogger("StandaloneCloudSync")
 
 CHECKPOINT_FILE = os.environ.get("SYNC_CHECKPOINT_FILE", "data/sync_checkpoint.json")
-INDEX_FILE = os.environ.get("SYNC_INDEX_FILE", "data/synced_index.jsonl.gz")
+INDEX_FILE = os.environ.get("SYNC_INDEX_FILE", "data/synced_index_001.jsonl.gz")
+MANIFEST_FILE = os.environ.get("SYNC_MANIFEST_FILE", "data/index_manifest.json")
 FAILED_FILE = os.environ.get("SYNC_FAILED_FILE", "data/failed_books.jsonl")
 
 # 默认配置（支持通过环境变量或 Secrets 动态传入，代码中不包含任何敏感明文）
@@ -456,28 +457,55 @@ class AlistClient:
         return ""
 
     def download_file(self, full_path: str) -> bytes:
-        """带自动 3 次重试与断线自愈的稳健下载机制"""
+        """带自动 3 次重试、智能浏览器伪装与双通道兜底的稳健下载机制"""
         last_err = None
+        dl_headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Accept": "*/*",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Referer": "https://pc.woozooo.com/"
+        }
 
         for attempt in range(1, 4):
             try:
                 token = self.get_token(force=(attempt > 1))
                 h = {"Authorization": token} if token else {}
-                resp = self.session.post(f"{self.url}/api/fs/get", headers=h, json={"path": full_path}, timeout=45)
+                resp = self.session.post(f"{self.url}/api/fs/get", headers=h, json={"path": full_path}, timeout=(15, 30))
                 d = resp.json()
                 if d.get("code") != 200:
                     raise RuntimeError(f"获取直链失败: {d.get('message')}")
-                raw_url = d.get("data", {}).get("raw_url")
-                if not raw_url:
-                    raise RuntimeError("未返回下载链接")
-                dl_resp = self.session.get(raw_url, timeout=90)
-                if dl_resp.status_code == 200:
-                    return dl_resp.content
-                raise RuntimeError(f"下载文件内容失败: HTTP {dl_resp.status_code}")
+                
+                data_obj = d.get("data", {})
+                raw_url = data_obj.get("raw_url")
+                sign = data_obj.get("sign", "")
+
+                urls_to_try = []
+                if raw_url:
+                    urls_to_try.append(("直链", raw_url, None))
+
+                encoded_path = "/".join(quote(part) for part in full_path.split("/") if part)
+                fallback_alist_url = f"{self.url}/d/{encoded_path}"
+                if sign:
+                    fallback_alist_url += f"?sign={sign}"
+                urls_to_try.append(("Alist国内中转", fallback_alist_url, token))
+
+                for channel_name, target_url, auth_token in urls_to_try:
+                    try:
+                        dl_h = dict(dl_headers)
+                        if auth_token:
+                            dl_h["Authorization"] = auth_token
+                        dl_resp = self.session.get(target_url, headers=dl_h, timeout=(15, 60))
+                        if dl_resp.status_code == 200 and dl_resp.content:
+                            return dl_resp.content
+                    except Exception as try_e:
+                        last_err = try_e
+                        continue
+
+                raise RuntimeError(f"所有可用下载通道均未响应: {last_err}")
             except Exception as e:
                 last_err = e
                 if attempt < 3:
-                    time.sleep(1.5 * attempt)
+                    time.sleep(2.0 * attempt)
         raise RuntimeError(f"下载文件重试 3 次均失败 ({full_path}): {last_err}")
 
     def list_files(self, root_path: str, completed_dirs: set = None):
@@ -660,42 +688,102 @@ class SyncCheckpointManager:
             self.save()
 
 
-class IndexRecorder:
-    """实时索引记录器 (支持追加写入 .jsonl.gz 与自动兼容历史 .jsonl 文件)"""
-    def __init__(self, index_path: str = INDEX_FILE):
-        self.index_path = index_path
-        self._lock = threading.Lock()
-        os.makedirs(os.path.dirname(os.path.abspath(self.index_path)), exist_ok=True)
-        self._auto_migrate_legacy()
+MAX_SHARD_SIZE = int(os.environ.get("SYNC_MAX_SHARD_MB", "20")) * 1024 * 1024  # 默认单卷 20MB，远低于 GitHub 100MB 限制
 
-    def _auto_migrate_legacy(self):
-        """如果存在旧版未压缩的 .jsonl 大文件，自动将其压缩升级为 .jsonl.gz 并安全清理旧文件"""
-        if not self.index_path.endswith(".gz"):
-            return
-        legacy_path = self.index_path[:-3]
-        if os.path.exists(legacy_path) and os.path.getsize(legacy_path) > 0:
+class IndexRecorder:
+    """实时索引记录器 (支持 20MB 自动分卷滚动压缩存储、清单维护与历史数据无损继承)"""
+    def __init__(self, data_dir_or_file: str = "data", max_shard_size: int = MAX_SHARD_SIZE):
+        if os.path.isfile(data_dir_or_file) or data_dir_or_file.endswith(".gz") or data_dir_or_file.endswith(".jsonl"):
+            self.data_dir = os.path.dirname(os.path.abspath(data_dir_or_file))
+        else:
+            self.data_dir = os.path.abspath(data_dir_or_file)
+        self.max_shard_size = max_shard_size
+        self.manifest_path = os.path.join(self.data_dir, "index_manifest.json")
+        self._lock = threading.Lock()
+        self._write_count = 0
+        os.makedirs(self.data_dir, exist_ok=True)
+        self._init_shards_and_manifest()
+
+    def _init_shards_and_manifest(self):
+        """初始化分卷状态并自动将历史单文件升级为分卷体系"""
+        legacy_uncompressed = os.path.join(self.data_dir, "synced_index.jsonl")
+        legacy_single_gz = os.path.join(self.data_dir, "synced_index.jsonl.gz")
+        part1_gz = os.path.join(self.data_dir, "synced_index_001.jsonl.gz")
+
+        # 1. 如果存在旧的未压缩单文件，先压缩升级
+        if os.path.exists(legacy_uncompressed) and os.path.getsize(legacy_uncompressed) > 0:
             try:
-                legacy_size_mb = os.path.getsize(legacy_path) / (1024 * 1024)
-                logger.info(f"检测到历史未压缩索引文件: {legacy_path} ({legacy_size_mb:.2f} MB)")
-                logger.info("正在执行 Gzip 极速压缩升级...")
-                
-                tmp_gz = self.index_path + ".tmp"
-                with open(legacy_path, "r", encoding="utf-8", errors="ignore") as in_f, \
+                logger.info(f"检测到历史未压缩索引: {legacy_uncompressed}，正在压缩升级为 Part 1 分卷...")
+                tmp_gz = part1_gz + ".tmp"
+                with open(legacy_uncompressed, "r", encoding="utf-8", errors="ignore") as in_f, \
                      gzip.open(tmp_gz, "wt", encoding="utf-8") as out_gf:
                     for line in in_f:
-                        line_s = line.strip()
-                        if line_s:
-                            out_gf.write(line_s + "\n")
-                
-                if os.path.exists(tmp_gz):
-                    if os.path.exists(self.index_path):
-                        os.remove(self.index_path)
-                    os.replace(tmp_gz, self.index_path)
-                    os.remove(legacy_path)
-                    new_size_mb = os.path.getsize(self.index_path) / (1024 * 1024)
-                    logger.info(f"Gzip 压缩升级完毕！体积从 {legacy_size_mb:.2f} MB 极速缩减至 {new_size_mb:.2f} MB，原文件已清理。")
+                        l = line.strip()
+                        if l:
+                            out_gf.write(l + "\n")
+                if os.path.exists(part1_gz):
+                    os.remove(part1_gz)
+                os.replace(tmp_gz, part1_gz)
+                os.remove(legacy_uncompressed)
+                logger.info("未压缩历史索引已成功升级为 synced_index_001.jsonl.gz 并清理原文件。")
             except Exception as e:
-                logger.warning(f"历史索引自动压缩迁移失败: {e}")
+                logger.warning(f"历史索引压缩升级异常: {e}")
+
+        # 2. 如果存在旧的单个 synced_index.jsonl.gz，平滑升级为 synced_index_001.jsonl.gz
+        if os.path.exists(legacy_single_gz) and not os.path.exists(part1_gz):
+            try:
+                os.replace(legacy_single_gz, part1_gz)
+                logger.info("已将旧版单一压缩索引自动平滑归档为首卷: synced_index_001.jsonl.gz")
+            except Exception as e:
+                logger.warning(f"归档迁移失败: {e}")
+
+        # 3. 扫描已有的分卷
+        self.parts = self._scan_existing_parts()
+        if not self.parts:
+            self.parts = ["synced_index_001.jsonl.gz"]
+
+        self._save_manifest()
+
+    def _scan_existing_parts(self) -> list:
+        found = []
+        if os.path.exists(self.data_dir):
+            for fname in sorted(os.listdir(self.data_dir)):
+                if fname.startswith("synced_index_") and fname.endswith(".jsonl.gz"):
+                    found.append(fname)
+        if not found and os.path.exists(os.path.join(self.data_dir, "synced_index.jsonl.gz")):
+            found.append("synced_index.jsonl.gz")
+        return sorted(found)
+
+    def _get_current_part_path(self) -> str:
+        current_name = self.parts[-1]
+        return os.path.join(self.data_dir, current_name)
+
+    def _rotate_to_next_shard(self):
+        """当当前分卷文件达到 20MB 时，自动封存并滚动开启下一个序号的分卷"""
+        curr_part_num = len(self.parts)
+        m = re.search(r'(\d+)', self.parts[-1])
+        if m:
+            curr_part_num = int(m.group(1))
+        next_part_num = curr_part_num + 1
+        next_part_name = f"synced_index_{next_part_num:03d}.jsonl.gz"
+        self.parts.append(next_part_name)
+        logger.info(f"【分卷自动滚动】上一分卷已满 20MB 完美封卷！自动开启新分卷: {next_part_name}")
+        self._save_manifest()
+
+    def _save_manifest(self):
+        try:
+            manifest_data = {
+                "version": 1,
+                "parts": self.parts,
+                "part_count": len(self.parts),
+                "updated_at": int(time.time())
+            }
+            tmp_m = self.manifest_path + ".tmp"
+            with open(tmp_m, "w", encoding="utf-8") as f:
+                json.dump(manifest_data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_m, self.manifest_path)
+        except Exception as e:
+            logger.warning(f"保存索引分卷清单失败: {e}")
 
     def record(self, title: str, fid: str, format_type: str = "txt", path: str = ""):
         payload = {
@@ -707,31 +795,32 @@ class IndexRecorder:
         if path:
             payload["path"] = path
         line = json.dumps(payload, ensure_ascii=False) + "\n"
+
         with self._lock:
-            if self.index_path.endswith(".gz"):
-                with gzip.open(self.index_path, "at", encoding="utf-8") as f:
-                    f.write(line)
-            else:
-                with open(self.index_path, "a", encoding="utf-8") as f:
-                    f.write(line)
+            curr_path = self._get_current_part_path()
+            if os.path.exists(curr_path) and os.path.getsize(curr_path) >= self.max_shard_size:
+                self._rotate_to_next_shard()
+                curr_path = self._get_current_part_path()
+
+            with gzip.open(curr_path, "at", encoding="utf-8") as f:
+                f.write(line)
+
+            self._write_count += 1
+            if self._write_count % 200 == 0:
+                self._save_manifest()
 
     def load_synced_records(self) -> tuple[set, set]:
-        """从历史索引台账加载已成功同步的文件路径集合与书名集合"""
+        """从所有历史分卷台账中深度聚合加载已成功同步的文件路径集合与书名集合"""
         paths = set()
         titles = set()
-        
-        target_files = []
-        if os.path.exists(self.index_path):
-            target_files.append(self.index_path)
-        legacy_path = self.index_path[:-3] if self.index_path.endswith(".gz") else (self.index_path + ".gz")
-        if os.path.exists(legacy_path):
-            target_files.append(legacy_path)
+        parts = self._scan_existing_parts()
 
-        for f_path in target_files:
+        for p_name in parts:
+            p_full = os.path.join(self.data_dir, p_name)
+            if not os.path.exists(p_full):
+                continue
             try:
-                is_gz = f_path.endswith(".gz")
-                opener = gzip.open(f_path, "rt", encoding="utf-8", errors="ignore") if is_gz else open(f_path, "r", encoding="utf-8", errors="ignore")
-                with opener as f:
+                with gzip.open(p_full, "rt", encoding="utf-8", errors="ignore") as f:
                     for line in f:
                         line = line.strip()
                         if line:
@@ -746,7 +835,29 @@ class IndexRecorder:
                             except Exception:
                                 pass
             except Exception as e:
-                logger.warning(f"读取历史索引台账 ({f_path}) 异常: {e}")
+                logger.warning(f"读取分卷台账 ({p_name}) 异常: {e}")
+
+        # 兼容读取可能存在的未压缩旧数据
+        legacy_p = os.path.join(self.data_dir, "synced_index.jsonl")
+        if os.path.exists(legacy_p):
+            try:
+                with open(legacy_p, "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line:
+                            try:
+                                d = json.loads(line)
+                                p = d.get("path")
+                                t = d.get("title")
+                                if p:
+                                    paths.add(p)
+                                if t:
+                                    titles.add(t)
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+
         return paths, titles
 
     def load_synced_titles(self) -> set:
