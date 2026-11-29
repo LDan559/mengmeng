@@ -193,6 +193,15 @@ class QuarkClient:
             try:
                 resp = self.session.post(f"{base_url}/pre?pr=ucpro&fr=pc&uc_param_str=", headers=headers, json=pre_payload, timeout=45)
                 pre_data = resp.json()
+                # 若服务端报告 size mismatch，自动剔除 hash 并切换为大文件通用分片预上传通道重试
+                if pre_data.get("code") != 0 and "size mismatch" in pre_data.get("message", "").lower():
+                    logger.warning(f"《{filename}》预上传触发服务端哈希大小冲突 (size mismatch)，自动切换为大文件通用多分片预上传通道重试...")
+                    fallback_payload = dict(pre_payload)
+                    fallback_payload.pop("md5", None)
+                    fallback_payload.pop("sha1", None)
+                    fallback_payload["upload_type"] = 2 if file_size > 5 * 1024 * 1024 else 1
+                    resp = self.session.post(f"{base_url}/pre?pr=ucpro&fr=pc&uc_param_str=", headers=headers, json=fallback_payload, timeout=45)
+                    pre_data = resp.json()
                 break
             except Exception as pe:
                 if p_attempt == 3:
@@ -239,113 +248,125 @@ class QuarkClient:
                     pass
                 time.sleep(1.0)
 
-        # 3. 构造日期与 OSS 上传授权
-        _now = datetime.now(timezone.utc)
+        # 3. 动态切块与分片上传 (针对超过 5MB 的大文件自动按 5MB 分片，小文件 1 块直传)
+        CHUNK_SIZE = 5 * 1024 * 1024  # 5MB 标准安全分块
+        chunks = [data[i:i + CHUNK_SIZE] for i in range(0, file_size, CHUNK_SIZE)] if file_size > 0 else [b""]
+        part_etags = []
+
         _days = ['Mon','Tue','Wed','Thu','Fri','Sat','Sun']
         _months = ['','Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec']
-        gmt_date = f"{_days[_now.weekday()]}, {_now.day:02d} {_months[_now.month]} {_now.year} {_now.hour:02d}:{_now.minute:02d}:{_now.second:02d} GMT"
         mime_type = "application/octet-stream"
-
-        auth_meta = (
-            f"PUT\n\n{mime_type}\n{gmt_date}\n"
-            f"x-oss-date:{gmt_date}\n"
-            f"x-oss-user-agent:aliyun-sdk-js/6.China6.18.2 Chrome 120.0.0.0 on Windows 10.0\n"
-            f"/{bucket}/{obj_key}?partNumber=1&uploadId={upload_id}"
-        )
-
-        auth_url = f"{base_url}/auth?pr=ucpro&fr=pc&uc_param_str="
-        auth_payload = {
-            "auth_info": auth_info,
-            "auth_meta": auth_meta,
-            "task_id": task_id,
-            "upload_id": upload_id
-        }
-        a_data = {}
-        for a_attempt in range(1, 4):
-            try:
-                a_resp = self.session.post(auth_url, headers=headers, json=auth_payload, timeout=45)
-                a_data = a_resp.json()
-                break
-            except Exception as ae:
-                if a_attempt == 3:
-                    raise RuntimeError(f"获取上传授权网络超时: {ae}")
-                time.sleep(1.0 * a_attempt)
-
-        if a_data.get("code") != 0:
-            raise RuntimeError(f"获取上传授权失败: {a_data.get('message')}")
-
-        ad = a_data.get("data", {})
-        auth_key = ad.get("auth_key", "")
-        upload_url_from_auth = ad.get("upload_url") or ad.get("url")
-        transfer_url_from_pre = d.get("transfer_url", "")
-        raw_target_url = upload_url_from_auth or transfer_url_from_pre
-
-        # 正确计算带 bucket 的 OSS 域名
         public_domain = f"{bucket}.pds.quark.cn" if bucket else "pds.quark.cn"
+        auth_url = f"{base_url}/auth?pr=ucpro&fr=pc&uc_param_str="
 
-        def _build_oss_url(scheme: str = "https") -> str:
-            if raw_target_url:
-                t_url = raw_target_url
-                if "://" in t_url:
-                    t_url = f"{scheme}://" + t_url.split("://", 1)[1]
-                else:
-                    t_url = f"{scheme}://{t_url}"
-                parsed = urlparse(t_url)
-                if parsed.netloc == "pds.quark.cn" and bucket:
-                    t_url = urlunparse(parsed._replace(netloc=public_domain))
-                if "uploadId=" not in t_url:
-                    sep = "&" if "?" in t_url else "?"
-                    return f"{t_url}{sep}partNumber=1&uploadId={upload_id}"
-                return t_url
-            return f"{scheme}://{public_domain}/{obj_key}?partNumber=1&uploadId={upload_id}"
+        for part_idx, chunk_data in enumerate(chunks, 1):
+            chunk_size = len(chunk_data)
+            _now = datetime.now(timezone.utc)
+            gmt_date = f"{_days[_now.weekday()]}, {_now.day:02d} {_months[_now.month]} {_now.year} {_now.hour:02d}:{_now.minute:02d}:{_now.second:02d} GMT"
 
-        oss_url_https = _build_oss_url("https")
-        oss_url_http = _build_oss_url("http")
-
-        u_headers = {
-            "User-Agent": headers["User-Agent"],
-            "Content-Type": mime_type,
-            "Content-Length": str(file_size),
-            "Authorization": auth_key,
-            "x-oss-date": gmt_date,
-            "x-oss-user-agent": "aliyun-sdk-js/6.China6.18.2 Chrome 120.0.0.0 on Windows 10.0"
-        }
-
-        # 4. 执行分片上传 (PUT 数据流，带 3 次容灾重试)
-        etag = None
-        for attempt in range(1, 4):
-            try:
-                cur_url = oss_url_https if attempt != 2 else oss_url_http
-                u_resp = self.session.put(cur_url, headers=u_headers, data=data, timeout=(30, 180))
-                if u_resp.status_code in [200, 201]:
-                    etag = u_resp.headers.get("ETag", "").replace('"', '')
+            # 3.1 获取当前分片的上传授权
+            auth_meta = (
+                f"PUT\n\n{mime_type}\n{gmt_date}\n"
+                f"x-oss-date:{gmt_date}\n"
+                f"x-oss-user-agent:aliyun-sdk-js/6.China6.18.2 Chrome 120.0.0.0 on Windows 10.0\n"
+                f"/{bucket}/{obj_key}?partNumber={part_idx}&uploadId={upload_id}"
+            )
+            auth_payload = {
+                "auth_info": auth_info,
+                "auth_meta": auth_meta,
+                "task_id": task_id,
+                "upload_id": upload_id
+            }
+            a_data = {}
+            for a_attempt in range(1, 4):
+                try:
+                    a_resp = self.session.post(auth_url, headers=headers, json=auth_payload, timeout=45)
+                    a_data = a_resp.json()
                     break
-                time.sleep(1.0)
-            except Exception as up_ex:
-                if attempt == 3:
-                    raise RuntimeError(f"OSS 分片上传失败: {up_ex}")
-                time.sleep(1.0)
+                except Exception as ae:
+                    if a_attempt == 3:
+                        raise RuntimeError(f"获取分片{part_idx}上传授权网络超时: {ae}")
+                    time.sleep(1.0 * a_attempt)
 
-        if not etag:
-            raise RuntimeError("OSS 分片上传未获取到 ETag")
+            if a_data.get("code") != 0:
+                raise RuntimeError(f"获取分片{part_idx}上传授权失败: {a_data.get('message')}")
+
+            ad = a_data.get("data", {})
+            auth_key = ad.get("auth_key", "")
+            upload_url_from_auth = ad.get("upload_url") or ad.get("url")
+            transfer_url_from_pre = d.get("transfer_url", "")
+            raw_target_url = upload_url_from_auth or transfer_url_from_pre
+
+            def _build_oss_part_url(scheme: str = "https") -> str:
+                if raw_target_url:
+                    t_url = raw_target_url
+                    if "://" in t_url:
+                        t_url = f"{scheme}://" + t_url.split("://", 1)[1]
+                    else:
+                        t_url = f"{scheme}://{t_url}"
+                    parsed = urlparse(t_url)
+                    if parsed.netloc == "pds.quark.cn" and bucket:
+                        t_url = urlunparse(parsed._replace(netloc=public_domain))
+                    if "uploadId=" not in t_url:
+                        sep = "&" if "?" in t_url else "?"
+                        return f"{t_url}{sep}partNumber={part_idx}&uploadId={upload_id}"
+                    if "partNumber=" in t_url:
+                        t_url = re.sub(r'partNumber=\d+', f'partNumber={part_idx}', t_url)
+                    return t_url
+                return f"{scheme}://{public_domain}/{obj_key}?partNumber={part_idx}&uploadId={upload_id}"
+
+            oss_url_https = _build_oss_part_url("https")
+            oss_url_http = _build_oss_part_url("http")
+
+            u_headers = {
+                "User-Agent": headers["User-Agent"],
+                "Content-Type": mime_type,
+                "Content-Length": str(chunk_size),
+                "Authorization": auth_key,
+                "x-oss-date": gmt_date,
+                "x-oss-user-agent": "aliyun-sdk-js/6.China6.18.2 Chrome 120.0.0.0 on Windows 10.0"
+            }
+
+            # 4. 执行当前分片的 PUT 上传 (带 3 次容灾重试)
+            cur_etag = None
+            for attempt in range(1, 4):
+                try:
+                    cur_url = oss_url_https if attempt != 2 else oss_url_http
+                    u_resp = self.session.put(cur_url, headers=u_headers, data=chunk_data, timeout=(30, 180))
+                    if u_resp.status_code in [200, 201]:
+                        cur_etag = u_resp.headers.get("ETag", "").replace('"', '')
+                        break
+                    time.sleep(1.0)
+                except Exception as up_ex:
+                    if attempt == 3:
+                        raise RuntimeError(f"OSS 分片{part_idx}上传失败: {up_ex}")
+                    time.sleep(1.0)
+
+            if not cur_etag:
+                raise RuntimeError(f"OSS 分片{part_idx}上传未获取到 ETag")
+
+            part_etags.append((part_idx, cur_etag))
 
         # 5. 合并分片 (CompleteMultipartUpload) - 夸克网盘非秒传文件必须的 OSS 标准合并协议
+        part_xml_items = "\n".join([
+            f'  <Part>\n    <PartNumber>{p_num}</PartNumber>\n    <ETag>"{p_etag}"</ETag>\n  </Part>'
+            for p_num, p_etag in part_etags
+        ])
         xml_body = (
             f'<?xml version="1.0" encoding="UTF-8"?>\n'
             f'<CompleteMultipartUpload>\n'
-            f'  <Part>\n'
-            f'    <PartNumber>1</PartNumber>\n'
-            f'    <ETag>"{etag}"</ETag>\n'
-            f'  </Part>\n'
+            f'{part_xml_items}\n'
             f'</CompleteMultipartUpload>'
         )
         xml_bytes = xml_body.encode('utf-8')
         content_md5 = base64.b64encode(hashlib.md5(xml_bytes).digest()).decode('utf-8')
 
         # 为 POST 合并分片获取 OSS 签名授权
+        _now_m = datetime.now(timezone.utc)
+        gmt_date_m = f"{_days[_now_m.weekday()]}, {_now_m.day:02d} {_months[_now_m.month]} {_now_m.year} {_now_m.hour:02d}:{_now_m.minute:02d}:{_now_m.second:02d} GMT"
         post_resource = f"/{bucket}/{obj_key}?uploadId={upload_id}"
         oss_headers = (
-            f"x-oss-date:{gmt_date}\n"
+            f"x-oss-date:{gmt_date_m}\n"
             f"x-oss-user-agent:aliyun-sdk-js/6.China6.18.2 Chrome 120.0.0.0 on Windows 10.0\n"
         )
         if b64_callback:
@@ -355,7 +376,7 @@ class QuarkClient:
             f"POST\n"
             f"{content_md5}\n"
             f"application/xml\n"
-            f"{gmt_date}\n"
+            f"{gmt_date_m}\n"
             f"{oss_headers}"
             f"{post_resource}"
         )
@@ -381,7 +402,7 @@ class QuarkClient:
             "Content-Length": str(len(xml_bytes)),
             "Content-MD5": content_md5,
             "Authorization": post_auth_key,
-            "x-oss-date": gmt_date,
+            "x-oss-date": gmt_date_m,
             "x-oss-user-agent": "aliyun-sdk-js/6.China6.18.2 Chrome 120.0.0.0 on Windows 10.0"
         }
         if b64_callback:
@@ -887,8 +908,35 @@ class IndexRecorder:
             if not all_parts:
                 return False
 
-            if not force and len(all_parts) <= 1:
-                return False
+            if not force:
+                if len(all_parts) <= 1:
+                    return False
+
+                # 智能密度探测：判断已有的多卷是否真正属于旧版单行追加导致的低密度虚胖
+                # 正常流式高压缩下，一个 20MB 分卷至少容纳 250,000~350,000 条记录
+                # 若已封存的各分卷记录条数充足 (>= 180,000 条)，说明已是合法的高密度满卷，无需重复重写历史封卷
+                has_bloated_shards = False
+                for p_name in all_parts[:-1]:
+                    p_full = os.path.join(self.data_dir, p_name)
+                    if os.path.exists(p_full):
+                        size_mb = os.path.getsize(p_full) / (1024 * 1024)
+                        if size_mb >= 15:  # 接近或达到 20MB 的已封卷
+                            try:
+                                with gzip.open(p_full, "rb") as gf:
+                                    cnt = sum(1 for _ in gf)
+                                if cnt < 180000:
+                                    has_bloated_shards = True
+                                    break
+                            except Exception:
+                                has_bloated_shards = True
+                                break
+                        else:
+                            # 未满 15MB 却不是最后一个卷，属于异常未满分卷，需要合并
+                            has_bloated_shards = True
+                            break
+
+                if not has_bloated_shards:
+                    return False
 
             logger.info(f"开始对历史索引分卷进行深度去重与流式重压缩合卷 (当前分卷数: {len(all_parts)})...")
             all_records = []
