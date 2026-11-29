@@ -26,6 +26,7 @@ import logging
 import queue
 import threading
 import collections
+import atexit
 from datetime import datetime, timezone
 from urllib.parse import urlparse, urlunparse, quote
 import requests
@@ -691,7 +692,7 @@ class SyncCheckpointManager:
 MAX_SHARD_SIZE = int(os.environ.get("SYNC_MAX_SHARD_MB", "20")) * 1024 * 1024  # 默认单卷 20MB，远低于 GitHub 100MB 限制
 
 class IndexRecorder:
-    """实时索引记录器 (支持 20MB 自动分卷滚动压缩存储、清单维护与历史数据无损继承)"""
+    """实时索引记录器 (支持持续流式高压缩、20MB 自动分卷滚动存储、清单维护与历史数据无损继承合卷)"""
     def __init__(self, data_dir_or_file: str = "data", max_shard_size: int = MAX_SHARD_SIZE):
         if os.path.isfile(data_dir_or_file) or data_dir_or_file.endswith(".gz") or data_dir_or_file.endswith(".jsonl"):
             self.data_dir = os.path.dirname(os.path.abspath(data_dir_or_file))
@@ -701,8 +702,11 @@ class IndexRecorder:
         self.manifest_path = os.path.join(self.data_dir, "index_manifest.json")
         self._lock = threading.Lock()
         self._write_count = 0
+        self._writer = None
+        self._writer_path = None
         os.makedirs(self.data_dir, exist_ok=True)
         self._init_shards_and_manifest()
+        atexit.register(self.close)
 
     def _init_shards_and_manifest(self):
         """初始化分卷状态并自动将历史单文件升级为分卷体系"""
@@ -744,6 +748,13 @@ class IndexRecorder:
 
         self._save_manifest()
 
+        # 4. 自动检测历史多分卷是否虚胖并进行紧凑瘦身合卷
+        if len(self.parts) > 1:
+            try:
+                self.compact_shards(force=False)
+            except Exception as ce:
+                logger.warning(f"历史分卷自动紧凑优化异常: {ce}")
+
     def _scan_existing_parts(self) -> list:
         found = []
         if os.path.exists(self.data_dir):
@@ -758,8 +769,30 @@ class IndexRecorder:
         current_name = self.parts[-1]
         return os.path.join(self.data_dir, current_name)
 
+    def _ensure_open_writer(self):
+        curr_path = self._get_current_part_path()
+        if self._writer is None or self._writer_path != curr_path:
+            if self._writer is not None:
+                try:
+                    self._writer.flush()
+                    self._writer.close()
+                except Exception:
+                    pass
+            mode = "at" if (os.path.exists(curr_path) and os.path.getsize(curr_path) > 0) else "wt"
+            self._writer = gzip.open(curr_path, mode, encoding="utf-8")
+            self._writer_path = curr_path
+
     def _rotate_to_next_shard(self):
         """当当前分卷文件达到 20MB 时，自动封存并滚动开启下一个序号的分卷"""
+        if self._writer is not None:
+            try:
+                self._writer.flush()
+                self._writer.close()
+            except Exception:
+                pass
+            self._writer = None
+            self._writer_path = None
+
         curr_part_num = len(self.parts)
         m = re.search(r'(\d+)', self.parts[-1])
         if m:
@@ -771,6 +804,8 @@ class IndexRecorder:
         self._save_manifest()
 
     def _save_manifest(self):
+        if not os.path.exists(self.data_dir):
+            return
         try:
             manifest_data = {
                 "version": 1,
@@ -797,20 +832,167 @@ class IndexRecorder:
         line = json.dumps(payload, ensure_ascii=False) + "\n"
 
         with self._lock:
-            curr_path = self._get_current_part_path()
-            if os.path.exists(curr_path) and os.path.getsize(curr_path) >= self.max_shard_size:
-                self._rotate_to_next_shard()
-                curr_path = self._get_current_part_path()
-
-            with gzip.open(curr_path, "at", encoding="utf-8") as f:
-                f.write(line)
-
+            self._ensure_open_writer()
+            self._writer.write(line)
             self._write_count += 1
+
+            # 每 50 本刷新一次底层压缩流并评估当前卷文件体积
+            if self._write_count % 50 == 0:
+                self._writer.flush()
+                curr_path = self._get_current_part_path()
+                if os.path.exists(curr_path) and os.path.getsize(curr_path) >= self.max_shard_size:
+                    self._rotate_to_next_shard()
+                    self._ensure_open_writer()
+
             if self._write_count % 200 == 0:
                 self._save_manifest()
 
+    def flush(self):
+        with self._lock:
+            if self._writer is not None:
+                try:
+                    self._writer.flush()
+                except Exception:
+                    pass
+
+    def close(self):
+        with self._lock:
+            if self._writer is not None:
+                try:
+                    self._writer.flush()
+                    self._writer.close()
+                except Exception as e:
+                    logger.warning(f"关闭索引分卷写入器异常: {e}")
+                finally:
+                    self._writer = None
+                    self._writer_path = None
+            self._save_manifest()
+
+    def compact_shards(self, force: bool = False) -> bool:
+        """深度整理并重压缩所有历史索引分卷：
+        消除每次单行追加导致的 Gzip 成员头虚胖膨胀，自动合并去重并紧凑流式重压缩；
+        若体积未达 20MB 上限则自动缩减多余分卷，实现极致瘦身与清理。
+        """
+        with self._lock:
+            if self._writer is not None:
+                try:
+                    self._writer.flush()
+                    self._writer.close()
+                except Exception:
+                    pass
+                self._writer = None
+                self._writer_path = None
+
+            all_parts = self._scan_existing_parts()
+            if not all_parts:
+                return False
+
+            if not force and len(all_parts) <= 1:
+                return False
+
+            logger.info(f"开始对历史索引分卷进行深度去重与流式重压缩合卷 (当前分卷数: {len(all_parts)})...")
+            all_records = []
+            seen_paths = set()
+            seen_keys = set()
+            total_raw_lines = 0
+
+            for p_name in all_parts:
+                p_full = os.path.join(self.data_dir, p_name)
+                if not os.path.exists(p_full):
+                    continue
+                try:
+                    with gzip.open(p_full, "rt", encoding="utf-8", errors="ignore") as f:
+                        for line in f:
+                            line = line.strip()
+                            if not line:
+                                continue
+                            total_raw_lines += 1
+                            try:
+                                d = json.loads(line)
+                                p = d.get("path")
+                                t = d.get("title")
+                                fid = d.get("fid")
+                                if p:
+                                    if p in seen_paths:
+                                        continue
+                                    seen_paths.add(p)
+                                elif t and fid:
+                                    k = (t, fid)
+                                    if k in seen_keys:
+                                        continue
+                                    seen_keys.add(k)
+                                all_records.append(d)
+                            except Exception:
+                                pass
+                except Exception as e:
+                    logger.warning(f"读取分卷进行整理时异常 ({p_name}): {e}")
+
+            if not all_records:
+                logger.info("未在历史分卷中读取到有效记录，跳过压缩整理。")
+                return False
+
+            before_bytes = sum(os.path.getsize(os.path.join(self.data_dir, p)) for p in all_parts if os.path.exists(os.path.join(self.data_dir, p)))
+
+            # 开始紧凑流式写入临时分卷
+            new_parts = []
+            curr_part_idx = 1
+            curr_tmp_name = f"synced_index_{curr_part_idx:03d}.jsonl.gz.compact_tmp"
+            curr_tmp_path = os.path.join(self.data_dir, curr_tmp_name)
+            curr_gz = gzip.open(curr_tmp_path, "wt", encoding="utf-8")
+            new_parts.append(f"synced_index_{curr_part_idx:03d}.jsonl.gz")
+
+            records_in_curr_part = 0
+            for rec in all_records:
+                curr_gz.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                records_in_curr_part += 1
+
+                if records_in_curr_part % 500 == 0:
+                    curr_gz.flush()
+                    if os.path.exists(curr_tmp_path) and os.path.getsize(curr_tmp_path) >= self.max_shard_size:
+                        curr_gz.close()
+                        curr_part_idx += 1
+                        curr_tmp_name = f"synced_index_{curr_part_idx:03d}.jsonl.gz.compact_tmp"
+                        curr_tmp_path = os.path.join(self.data_dir, curr_tmp_name)
+                        curr_gz = gzip.open(curr_tmp_path, "wt", encoding="utf-8")
+                        new_parts.append(f"synced_index_{curr_part_idx:03d}.jsonl.gz")
+                        records_in_curr_part = 0
+
+            curr_gz.close()
+
+            # 将临时分卷替换为正式分卷
+            for i, p_name in enumerate(new_parts, 1):
+                tmp_p = os.path.join(self.data_dir, f"synced_index_{i:03d}.jsonl.gz.compact_tmp")
+                target_p = os.path.join(self.data_dir, p_name)
+                if os.path.exists(target_p):
+                    os.remove(target_p)
+                os.replace(tmp_p, target_p)
+
+            # 清理已被合并的多余旧分卷
+            for old_p in all_parts:
+                if old_p not in new_parts:
+                    old_full = os.path.join(self.data_dir, old_p)
+                    try:
+                        if os.path.exists(old_full):
+                            os.remove(old_full)
+                            logger.info(f"清理已合卷的多余旧分卷: {old_p}")
+                    except Exception as e:
+                        logger.warning(f"删除旧分卷失败 {old_p}: {e}")
+
+            self.parts = new_parts
+            self._save_manifest()
+
+            after_bytes = sum(os.path.getsize(os.path.join(self.data_dir, p)) for p in self.parts if os.path.exists(os.path.join(self.data_dir, p)))
+            saved_mb = (before_bytes - after_bytes) / (1024 * 1024)
+            logger.info(
+                f"【索引深度优化完成】原始记录: {total_raw_lines} 条 -> 去重后有效: {len(all_records)} 条 | "
+                f"分卷数: {len(all_parts)} 卷 -> {len(self.parts)} 卷 | "
+                f"体积: {before_bytes / (1024*1024):.2f}MB -> {after_bytes / (1024*1024):.2f}MB (节省 {saved_mb:.2f}MB)"
+            )
+            return True
+
     def load_synced_records(self) -> tuple[set, set]:
         """从所有历史分卷台账中深度聚合加载已成功同步的文件路径集合与书名集合"""
+        self.flush()
         paths = set()
         titles = set()
         parts = self._scan_existing_parts()
@@ -1297,6 +1479,7 @@ def execute_sync(
         "last_checkpoint": last_saved_path[0] or "无",
         "bucket_display": f"{b_state.get('parent_dir')}/{b_state.get('level1_idx'):02d}/{b_state.get('level2_idx'):03d}"
     }
+    idx_recorder.close()
     write_github_step_summary(res)
     return res
 
@@ -1341,7 +1524,7 @@ def auto_retry_failed_books(
 
             low_name = f_name.lower()
             fmt = "zip" if low_name.endswith(".zip") else ("epub" if low_name.endswith(".epub") else "txt")
-            idx_recorder.record(title, fid, fmt)
+            idx_recorder.record(title=title, fid=fid, format_type=fmt, path=f_path)
 
             bucket_mgr.current_count += 1
             success_paths.add(f_path)
@@ -1484,6 +1667,7 @@ def execute_retry_failed(
     logger.info(f"剩余失败台账已更新保存至: {FAILED_FILE}")
     logger.info("==================================================")
 
+    idx_recorder.close()
     res = {
         "status": "RETRY_COMPLETED",
         "recovered_count": recovered_cnt,
@@ -1503,7 +1687,13 @@ def main():
     parser.add_argument("--concurrency", type=int, default=8, help="并发下载线程数 (默认 8)")
     parser.add_argument("--max-seconds", type=int, default=18000, help="单批次最大安全运行时长(秒)，默认 18000 秒(5小时)")
     parser.add_argument("--retry-failed", action="store_true", help="专向补漏模式 (对历史失败书籍二次打捞)")
+    parser.add_argument("--compact-index", action="store_true", help="一键深度整理并重压缩所有历史索引分卷 (合卷瘦身)")
     args = parser.parse_args()
+
+    if args.compact_index:
+        idx_recorder = IndexRecorder(INDEX_FILE)
+        idx_recorder.compact_shards(force=True)
+        sys.exit(0)
 
     cookie = args.cookie or (os.environ.get("QUARK_COOKIE") or "").strip()
     if not cookie:
