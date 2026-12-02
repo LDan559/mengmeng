@@ -23,6 +23,10 @@ on:
         description: "是否为专向补漏模式 (重新打捞历史失败书籍)"
         type: boolean
         default: false
+      full_scan:
+        description: "强制全量巡检 (忽略已完结目录缓存，重扫全部目录查漏)"
+        type: boolean
+        default: false
       custom_cookie:
         description: "临时覆盖夸克 Cookie (留空则默认读取 Secrets.QUARK_COOKIE)"
         required: false
@@ -78,6 +82,7 @@ jobs:
           CONCURRENCY: ${{ inputs.concurrency }}
           MAX_SECONDS: ${{ inputs.max_seconds }}
           RETRY_FAILED: ${{ inputs.retry_failed }}
+          FULL_SCAN: ${{ inputs.full_scan }}
           GITHUB_ACTIONS: "true"
         run: |
           # 优先读取界面临时输入，默认读取仓库加密 Secrets
@@ -109,7 +114,12 @@ jobs:
             EXTRA_ARGS="--retry-failed"
             echo "【运行模式】启动历史失败书籍专向补漏打捞模式"
           else
-            echo "【运行模式】标准断点全速同步模式"
+            if [ "${{ inputs.full_scan }}" = "true" ]; then
+              EXTRA_ARGS="--full-scan"
+              echo "【运行模式】标准断点全速同步模式 (强制全量目录巡检)"
+            else
+              echo "【运行模式】标准断点全速同步模式"
+            fi
           fi
 
           python standalone_sync.py \
