@@ -511,6 +511,7 @@ class AlistClient:
                     fallback_alist_url += f"?sign={sign}"
                 urls_to_try.append(("Alist国内中转", fallback_alist_url, token))
 
+                channel_errors = []
                 for channel_name, target_url, auth_token in urls_to_try:
                     try:
                         dl_h = dict(dl_headers)
@@ -519,76 +520,225 @@ class AlistClient:
                         dl_resp = self.session.get(target_url, headers=dl_h, timeout=(15, 60))
                         if dl_resp.status_code == 200 and dl_resp.content:
                             return dl_resp.content
+                        if dl_resp.status_code == 200:
+                            channel_errors.append(f"{channel_name}: HTTP 200 空内容(0字节)")
+                        else:
+                            snippet = ""
+                            try:
+                                ctype = dl_resp.headers.get("Content-Type", "").lower()
+                                if "text" in ctype or "json" in ctype or "xml" in ctype or "html" in ctype:
+                                    snippet = (dl_resp.text or "").strip().replace("\n", " ").replace("\r", " ")[:80]
+                            except Exception:
+                                pass
+                            err_msg = f"{channel_name}: HTTP {dl_resp.status_code}"
+                            if snippet:
+                                err_msg += f" ({snippet})"
+                            channel_errors.append(err_msg)
                     except Exception as try_e:
-                        last_err = try_e
+                        channel_errors.append(f"{channel_name}: {type(try_e).__name__}: {try_e}")
                         continue
 
-                raise RuntimeError(f"所有可用下载通道均未响应: {last_err}")
+                raise RuntimeError(" | ".join(channel_errors) if channel_errors else "无可用下载通道")
             except Exception as e:
                 last_err = e
+                if "object not found" in str(e).lower():
+                    break
                 if attempt < 3:
                     time.sleep(2.0 * attempt)
         raise RuntimeError(f"下载文件重试 3 次均失败 ({full_path}): {last_err}")
 
-    def list_files(self, root_path: str, completed_dirs: set = None):
+    def list_files(
+        self,
+        root_path: str,
+        completed_dirs: set = None,
+        on_dir_scanned=None,
+        scan_concurrency: int = 4,
+        stop_event: threading.Event = None
+    ):
+        """支持已完结目录 0 请求跳过与多线程并发扫描目录树的 Alist 文件迭代器"""
         dirs_queue = collections.deque([(root_path, 0)])
-        token = self.get_token()
         completed_set = set(completed_dirs or [])
+        token_lock = threading.Lock()
+        shared_token = [self.get_token()]
+        queue_lock = threading.Lock()
+        active_or_queued_dirs = [1]
+        skipped_dirs_count = [0]
+        result_queue = queue.Queue(maxsize=2000)
+        internal_stop = threading.Event()
+        book_exts = (".txt", ".epub", ".zip", ".mobi", ".azw3", ".pdf", ".azw", ".rar", ".7z")
 
-        while dirs_queue:
-            curr_dir, depth = dirs_queue.popleft()
-            if depth > 30:
-                continue
+        def _should_stop() -> bool:
+            return internal_stop.is_set() or (stop_event is not None and stop_event.is_set())
 
-            if completed_set and curr_dir in completed_set:
-                logger.info(f"【0秒极速跳过】已全量归档的历史大目录: {curr_dir}")
-                continue
+        def _get_shared_token(session: requests.Session, force: bool = False) -> str:
+            with token_lock:
+                if shared_token[0] and not force:
+                    return shared_token[0]
+                try:
+                    resp = session.post(
+                        f"{self.url}/api/auth/login",
+                        json={"username": "admin", "password": self.pwd},
+                        timeout=15
+                    )
+                    d = resp.json()
+                    if d.get("code") == 200:
+                        shared_token[0] = d.get("data", {}).get("token", "")
+                except Exception:
+                    pass
+                return shared_token[0]
 
-            page = 1
-            per_page = 200
-            while True:
-                h = {"Authorization": token} if token else {}
-                payload = {"path": curr_dir, "page": page, "per_page": per_page, "refresh": False}
-                data = None
-                for fetch_attempt in range(1, 4):
-                    try:
-                        resp = self.session.post(f"{self.url}/api/fs/list", headers=h, json=payload, timeout=35)
-                        data = resp.json()
-                        if data.get("code") == 200:
-                            break
-                        if data.get("code") in [401, 403]:
-                            token = self.get_token(force=True)
-                            h = {"Authorization": token} if token else {}
-                    except Exception:
-                        pass
-                    time.sleep(1.0)
+        def _put_result(item_tuple) -> bool:
+            while not _should_stop():
+                try:
+                    result_queue.put(item_tuple, timeout=0.5)
+                    return True
+                except queue.Full:
+                    continue
+            return False
 
-                if not data or data.get("code") != 200:
-                    break
+        def _scanner_worker():
+            session = requests.Session()
+            while not _should_stop():
+                curr_dir = None
+                depth = 0
+                with queue_lock:
+                    if dirs_queue:
+                        curr_dir, depth = dirs_queue.popleft()
+                    elif active_or_queued_dirs[0] <= 0:
+                        break
+                if curr_dir is None:
+                    time.sleep(0.05)
+                    continue
 
-                content = data.get("data", {})
-                items = content.get("content") or []
-                total = content.get("total", 0)
+                dir_has_subdirs = False
+                dir_book_count = 0
+                dir_scan_ok = True
+                was_skipped = False
 
-                if not items:
-                    break
-
-                for item in items:
-                    name = item.get("name", "")
-                    if item.get("is_dir"):
-                        if not name.startswith("."):
-                            sub = f"{curr_dir}/{name}" if curr_dir != "/" else f"/{name}"
-                            dirs_queue.append((sub, depth + 1))
+                try:
+                    if depth > 30:
+                        dir_scan_ok = False
+                    elif completed_set and curr_dir in completed_set:
+                        was_skipped = True
+                        with queue_lock:
+                            skipped_dirs_count[0] += 1
+                            cnt = skipped_dirs_count[0]
+                        if cnt == 1 or cnt % 200 == 0:
+                            logger.info(f"【0请求极速跳过】已跳过 {cnt} 个已全量归档末端目录 (当前: {curr_dir})")
                     else:
-                        sub = f"{curr_dir}/{name}" if curr_dir != "/" else f"/{name}"
-                        low = name.lower()
-                        if any(low.endswith(ext) for ext in [".txt", ".epub", ".zip", ".mobi", ".azw3", ".pdf", ".azw", ".rar", ".7z"]):
-                            yield {"name": name, "full_path": sub, "size": item.get("size", 0)}
+                        page = 1
+                        per_page = 200
+                        token = _get_shared_token(session, force=False)
+                        while not _should_stop():
+                            h = {"Authorization": token} if token else {}
+                            payload = {"path": curr_dir, "page": page, "per_page": per_page, "refresh": False}
+                            data = None
+                            for _ in range(1, 4):
+                                if _should_stop():
+                                    break
+                                try:
+                                    resp = session.post(f"{self.url}/api/fs/list", headers=h, json=payload, timeout=35)
+                                    data = resp.json()
+                                    if data.get("code") == 200:
+                                        break
+                                    if data.get("code") in [401, 403]:
+                                        token = _get_shared_token(session, force=True)
+                                        h = {"Authorization": token} if token else {}
+                                except Exception:
+                                    pass
+                                time.sleep(1.0)
 
-                if page * per_page >= total or len(items) < per_page:
+                            if _should_stop():
+                                dir_scan_ok = False
+                                break
+
+                            if not data or data.get("code") != 200:
+                                dir_scan_ok = False
+                                break
+
+                            content = data.get("data", {})
+                            items = content.get("content") or []
+                            total = content.get("total", 0)
+                            if not items:
+                                break
+
+                            new_subdirs = []
+                            for item in items:
+                                name = item.get("name", "")
+                                if item.get("is_dir"):
+                                    if not name.startswith("."):
+                                        dir_has_subdirs = True
+                                        sub = f"{curr_dir}/{name}" if curr_dir != "/" else f"/{name}"
+                                        new_subdirs.append((sub, depth + 1))
+                                else:
+                                    sub = f"{curr_dir}/{name}" if curr_dir != "/" else f"/{name}"
+                                    if name.lower().endswith(book_exts):
+                                        dir_book_count += 1
+                                        if not _put_result(("FILE", {"name": name, "full_path": sub, "size": item.get("size", 0), "dir_path": curr_dir})):
+                                            dir_scan_ok = False
+                                            break
+
+                            if new_subdirs:
+                                with queue_lock:
+                                    dirs_queue.extend(new_subdirs)
+                                    active_or_queued_dirs[0] += len(new_subdirs)
+
+                            if _should_stop() or not dir_scan_ok:
+                                dir_scan_ok = False
+                                break
+
+                            if page * per_page >= total or len(items) < per_page:
+                                break
+                            page += 1
+                            time.sleep(0.02)
+
+                        if not was_skipped and not _should_stop():
+                            _put_result(("DIR_DONE", curr_dir, dir_book_count, dir_has_subdirs, dir_scan_ok))
+                finally:
+                    with queue_lock:
+                        active_or_queued_dirs[0] -= 1
+                        if active_or_queued_dirs[0] <= 0:
+                            try:
+                                result_queue.put_nowait(("ALL_DONE",))
+                            except queue.Full:
+                                pass
+
+        worker_num = max(1, min(8, scan_concurrency))
+        scanners = []
+        for _ in range(worker_num):
+            t = threading.Thread(target=_scanner_worker, daemon=True)
+            t.start()
+            scanners.append(t)
+
+        try:
+            while not _should_stop():
+                try:
+                    msg = result_queue.get(timeout=0.5)
+                except queue.Empty:
+                    if all(not t.is_alive() for t in scanners) and result_queue.empty():
+                        break
+                    continue
+
+                kind = msg[0]
+                if kind == "ALL_DONE":
+                    if skipped_dirs_count[0] > 0:
+                        logger.info(f"【目录跳过汇总】本轮扫描共跳过 {skipped_dirs_count[0]} 个已完结末端目录。")
                     break
-                page += 1
-                time.sleep(0.02)
+                elif kind == "DIR_DONE":
+                    if on_dir_scanned is not None and not _should_stop():
+                        _, d_path, b_cnt, has_sub, s_ok = msg
+                        on_dir_scanned(d_path, b_cnt, has_sub, s_ok)
+                elif kind == "FILE":
+                    yield msg[1]
+        finally:
+            internal_stop.set()
+            try:
+                while not result_queue.empty():
+                    result_queue.get_nowait()
+            except Exception:
+                pass
+            for t in scanners:
+                t.join(timeout=3.0)
 
 
 class QuarkBucketManager:
@@ -651,9 +801,10 @@ class QuarkBucketManager:
 
 
 class SyncCheckpointManager:
-    """断点与故障记录管理"""
+    """断点与故障记录管理 (线程安全原子写入)"""
     def __init__(self, path: str = CHECKPOINT_FILE):
         self.path = path
+        self._lock = threading.Lock()
         self.data = {
             "status": "IDLE",
             "nickname": "",
@@ -680,34 +831,43 @@ class SyncCheckpointManager:
             except Exception:
                 pass
 
-    def save(self):
+    def _save_unlocked(self):
         try:
-            os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
-            with open(self.path, "w", encoding="utf-8") as f:
+            abs_path = os.path.abspath(self.path)
+            os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+            tmp_path = abs_path + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(self.data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, abs_path)
         except Exception as e:
             logger.warning(f"保存断点失败: {e}")
 
+    def save(self):
+        with self._lock:
+            self._save_unlocked()
+
     def record_success(self, title: str, full_path: str, bucket_mgr: QuarkBucketManager, increment: int = 1):
-        self.data["status"] = "RUNNING"
-        self.data["last_success_title"] = title
-        self.data["last_success_path"] = full_path
-        self.data["total_synced_books"] = self.data.get("total_synced_books", 0) + increment
-        self.data["bucket_state"] = bucket_mgr.export_state()
-        self.save()
+        with self._lock:
+            self.data["status"] = "RUNNING"
+            self.data["last_success_title"] = title
+            self.data["last_success_path"] = full_path
+            self.data["total_synced_books"] = self.data.get("total_synced_books", 0) + increment
+            self.data["bucket_state"] = bucket_mgr.export_state()
+            self._save_unlocked()
 
     def mark_dirs_completed(self, dir_paths: list):
-        if "completed_dirs" not in self.data or not isinstance(self.data["completed_dirs"], list):
-            self.data["completed_dirs"] = []
-        cur_set = set(self.data["completed_dirs"])
-        changed = False
-        for p in dir_paths:
-            if p and p not in cur_set:
-                self.data["completed_dirs"].append(p)
-                cur_set.add(p)
-                changed = True
-        if changed:
-            self.save()
+        with self._lock:
+            if "completed_dirs" not in self.data or not isinstance(self.data["completed_dirs"], list):
+                self.data["completed_dirs"] = []
+            cur_set = set(self.data["completed_dirs"])
+            changed = False
+            for p in dir_paths:
+                if p and p not in cur_set:
+                    self.data["completed_dirs"].append(p)
+                    cur_set.add(p)
+                    changed = True
+            if changed:
+                self._save_unlocked()
 
 
 MAX_SHARD_SIZE = int(os.environ.get("SYNC_MAX_SHARD_MB", "20")) * 1024 * 1024  # 默认单卷 20MB，远低于 GitHub 100MB 限制
@@ -1250,7 +1410,8 @@ def execute_sync(
     max_books: int = 20000,
     delay: float = 0.05,
     concurrency: int = 8,
-    max_seconds: int = 18000
+    max_seconds: int = 18000,
+    full_scan: bool = False
 ):
     master_quark = QuarkClient()
     ok, nick = master_quark.check_login(quark_cookie)
@@ -1270,11 +1431,23 @@ def execute_sync(
     failed_recorder = FailedBooksRecorder(FAILED_FILE)
     synced_paths, synced_titles = idx_recorder.load_synced_records()
 
+    failed_dir_set = {
+        os.path.dirname(item.get("path", ""))
+        for item in failed_recorder.load_all()
+        if item.get("status") != "DEAD_LINK" and item.get("path")
+    }
+    raw_completed_dirs = chk_mgr.data.get("completed_dirs") or []
+    active_completed_dirs = set() if full_scan else (set(raw_completed_dirs) - failed_dir_set)
+
     logger.info("==================================================")
     logger.info(f"启动多线程全速云端搬运: 网盘 [{nick}] (并发: {concurrency} 线程)")
     logger.info(f"目标 Alist 服务: {alist_url} (目录: {alist_path})")
     logger.info(f"【直通全量模式】零敏感词拦截、零书名去重，蓝奏云全量文件 100% 完整搬运！")
     logger.info(f"历史断点已同步台账: 共 {len(synced_paths) or len(synced_titles)} 条")
+    logger.info(
+        f"已归档可跳过末端目录: {len(raw_completed_dirs)} 个"
+        + (" (当前开启强制全量巡检模式，将重扫全部目录)" if full_scan else "")
+    )
     logger.info(f"实时索引输出: {INDEX_FILE}")
     logger.info(f"本次批次目标: {max_books} 本 | 安全运行上限: {max_seconds // 60} 分钟")
     logger.info("==================================================")
@@ -1286,6 +1459,37 @@ def execute_sync(
     # 线程锁：bucket_lock 保证两级分桶目录安全轮转，stat_lock 保证全局计数与断点原子更新
     bucket_lock = threading.Lock()
     stat_lock = threading.Lock()
+    dir_lock = threading.Lock()
+
+    dir_pending_counts = collections.Counter()
+    dir_failed_counts = collections.Counter()
+    dir_scan_finished = set()
+    pending_completed_buffer = []
+    scan_had_error = [False]
+
+    def _flush_completed_dirs(force: bool = False):
+        batch = None
+        with dir_lock:
+            if pending_completed_buffer and (force or len(pending_completed_buffer) >= 50):
+                batch = list(pending_completed_buffer)
+                pending_completed_buffer.clear()
+        if batch:
+            chk_mgr.mark_dirs_completed(batch)
+
+    def _on_dir_scanned(dir_path: str, book_count: int, has_subdirs: bool, scan_ok: bool):
+        if not scan_ok:
+            scan_had_error[0] = True
+            return
+        if stop_event.is_set() or has_subdirs or book_count == 0 or dir_path in failed_dir_set:
+            return
+        flush_now = False
+        with dir_lock:
+            dir_scan_finished.add(dir_path)
+            if dir_pending_counts[dir_path] == 0 and dir_failed_counts[dir_path] == 0:
+                pending_completed_buffer.append(dir_path)
+                flush_now = len(pending_completed_buffer) >= 50
+        if flush_now:
+            _flush_completed_dirs(force=False)
 
     success_cnt = 0
     fail_cnt = 0
@@ -1310,7 +1514,7 @@ def execute_sync(
                 task_queue.task_done()
                 break
 
-            f_name, f_path, title = task
+            f_name, f_path, title, f_dir = task
 
             try:
                 # 1. 内存流下载 (并发下载全速进行，网络 I/O 完全重叠)
@@ -1334,6 +1538,16 @@ def execute_sync(
                 idx_recorder.record(title=title, fid=fid, format_type=fmt, path=f_path)
                 synced_paths.add(f_path)
                 synced_titles.add(title)
+
+                flush_dir = False
+                with dir_lock:
+                    if dir_pending_counts[f_dir] > 0:
+                        dir_pending_counts[f_dir] -= 1
+                    if f_dir in dir_scan_finished and dir_pending_counts[f_dir] == 0 and dir_failed_counts[f_dir] == 0:
+                        pending_completed_buffer.append(f_dir)
+                        flush_dir = len(pending_completed_buffer) >= 50
+                if flush_dir:
+                    _flush_completed_dirs(force=False)
 
                 # 6. 更新成功统计与断点
                 with stat_lock:
@@ -1369,6 +1583,10 @@ def execute_sync(
                     time.sleep(delay + random.uniform(0.01, 0.05))
 
             except Exception as ex:
+                with dir_lock:
+                    if dir_pending_counts[f_dir] > 0:
+                        dir_pending_counts[f_dir] -= 1
+                    dir_failed_counts[f_dir] += 1
                 with stat_lock:
                     fail_cnt += 1
                     consecutive_fails += 1
@@ -1393,11 +1611,19 @@ def execute_sync(
     # 生产者：基于网盘历史索引台账进行全量毫秒级精准增量去重
     logger.info("开始扫描 Alist 文件列表并投递搬运队列...")
     is_all_files_exhausted = False
+    sentinels_sent = False
     skipped_synced_count = 0
     scanned_total_count = 0
+    scan_threads = min(6, max(2, concurrency // 2))
 
     try:
-        for item in master_alist.list_files(alist_path):
+        for item in master_alist.list_files(
+            alist_path,
+            completed_dirs=active_completed_dirs,
+            on_dir_scanned=_on_dir_scanned,
+            scan_concurrency=scan_threads,
+            stop_event=stop_event
+        ):
             if stop_event.is_set():
                 break
             if time.time() - start_time >= max_seconds:
@@ -1407,6 +1633,7 @@ def execute_sync(
 
             f_name = item["name"]
             f_path = item["full_path"]
+            f_dir = item.get("dir_path") or os.path.dirname(f_path)
             title = clean_book_title(f_name)
             scanned_total_count += 1
 
@@ -1422,48 +1649,73 @@ def execute_sync(
             if is_already_synced:
                 skipped_synced_count += 1
                 if skipped_synced_count % 3000 == 0:
-                    logger.info(f"断点跳过已搬运文件... (已跳过 {skipped_synced_count} 本已搬运书籍 | 当前目录: {os.path.dirname(f_path)})")
+                    logger.info(f"断点跳过已搬运文件... (已跳过 {skipped_synced_count} 本已搬运书籍 | 当前目录: {f_dir})")
                 continue
 
-            # 发现网盘未收录的新小说，阻塞放入并发搬运队列
+            # 发现网盘未收录的新小说，先计入目录未完成数，再阻塞放入并发搬运队列
+            with dir_lock:
+                dir_pending_counts[f_dir] += 1
+            enqueued = False
             while not stop_event.is_set():
                 try:
-                    task_queue.put((f_name, f_path, title), timeout=1.0)
+                    task_queue.put((f_name, f_path, title, f_dir), timeout=1.0)
+                    enqueued = True
                     break
                 except queue.Full:
                     continue
+            if not enqueued:
+                with dir_lock:
+                    if dir_pending_counts[f_dir] > 0:
+                        dir_pending_counts[f_dir] -= 1
         else:
             if not stop_event.is_set():
-                is_all_files_exhausted = True
+                # 全部文件已入队，投递退出哨兵并等待工作线程消费完队列尾部的剩余任务
+                for _ in range(concurrency):
+                    while not stop_event.is_set():
+                        try:
+                            task_queue.put(None, timeout=1.0)
+                            break
+                        except queue.Full:
+                            continue
+                sentinels_sent = True
+                for t in workers:
+                    t.join(timeout=300)
+                if not stop_event.is_set() and not scan_had_error[0]:
+                    is_all_files_exhausted = True
 
     except Exception as e:
+        scan_had_error[0] = True
         logger.error(f"扫描 Alist 列表异常: {e}")
     finally:
         # 无论何种原因退出扫描，确保通知所有 Worker 停工
         stop_event.set()
-        # 清空队列中积压的未消费任务，防止队列满载导致任何阻塞死锁
-        try:
-            while not task_queue.empty():
-                try:
-                    task_queue.get_nowait()
-                    task_queue.task_done()
-                except Exception:
-                    break
-        except Exception:
-            pass
-
-        # 尝试投递非阻塞退出哨兵
-        for _ in range(concurrency):
+        if not sentinels_sent:
+            # 清空队列中积压的未消费任务，防止队列满载导致任何阻塞死锁
             try:
-                task_queue.put_nowait(None)
+                while not task_queue.empty():
+                    try:
+                        task_queue.get_nowait()
+                        task_queue.task_done()
+                    except Exception:
+                        break
             except Exception:
                 pass
+
+            # 尝试投递非阻塞退出哨兵
+            for _ in range(concurrency):
+                try:
+                    task_queue.put_nowait(None)
+                except Exception:
+                    pass
 
     # 等待所有工作线程平稳退出 (带超时保护，绝不无限期挂死)
     logger.info("等待所有并发工作线程平稳收工...")
     for t in workers:
         t.join(timeout=10)
     logger.info("所有工作线程已全部安全退出。")
+
+    # 将本批次确认完结的末端目录落盘保存
+    _flush_completed_dirs(force=True)
 
     # 全自动补漏环节：若运行时间未耗尽则尝试打捞，若时间已到则留存至下批次
     if time.time() - start_time < max_seconds:
@@ -1495,11 +1747,12 @@ def execute_sync(
     chk_mgr.save()
     logger.info(f"==================================================")
     logger.info(f"批次完成！本批成功搬运: {success_cnt} 本，失败: {fail_cnt} 本，累计总数: {total_synced_now} 本")
+    logger.info(f"已归档可跳过末端目录累计: {len(chk_mgr.data.get('completed_dirs') or [])} 个")
     logger.info(f"实时索引已安全写入: {INDEX_FILE}")
     logger.info(f"==================================================")
 
     need_relay = False
-    if is_all_files_exhausted and not stop_event.is_set():
+    if is_all_files_exhausted:
         final_status = "ALL_FINISHED"
         logger.info("恭喜！蓝奏云中全部小说文件已全部搬运并补漏完毕！系统已彻底全部收工。")
     else:
@@ -1735,6 +1988,7 @@ def main():
     parser.add_argument("--concurrency", type=int, default=8, help="并发下载线程数 (默认 8)")
     parser.add_argument("--max-seconds", type=int, default=18000, help="单批次最大安全运行时长(秒)，默认 18000 秒(5小时)")
     parser.add_argument("--retry-failed", action="store_true", help="专向补漏模式 (对历史失败书籍二次打捞)")
+    parser.add_argument("--full-scan", action="store_true", help="强制全量巡检 (忽略已完结目录缓存，重扫全部目录查漏)")
     parser.add_argument("--compact-index", action="store_true", help="一键深度整理并重压缩所有历史索引分卷 (合卷瘦身)")
     args = parser.parse_args()
 
@@ -1768,6 +2022,7 @@ def main():
     env_sec = os.environ.get("MAX_SECONDS")
     max_seconds = int(env_sec) if (env_sec and env_sec.isdigit()) else args.max_seconds
     is_retry = args.retry_failed or (os.environ.get("RETRY_FAILED") in ["1", "true", "True"])
+    is_full_scan = args.full_scan or (os.environ.get("FULL_SCAN") in ["1", "true", "True"])
 
     if not cookie:
         logger.error("未检测到有效的夸克网盘 Cookie！可通过环境变量 QUARK_COOKIE、本地 cookie.txt 或参数 --cookie 传入。")
@@ -1797,7 +2052,8 @@ def main():
             max_books=args.max_books,
             delay=args.delay,
             concurrency=concurrency,
-            max_seconds=max_seconds
+            max_seconds=max_seconds,
+            full_scan=is_full_scan
         )
 
 
