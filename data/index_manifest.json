@@ -4,8 +4,9 @@
     "synced_index_001.jsonl.gz",
     "synced_index_002.jsonl.gz",
     "synced_index_003.jsonl.gz",
-    "synced_index_004.jsonl.gz"
+    "synced_index_004.jsonl.gz",
+    "synced_index_005.jsonl.gz"
   ],
-  "part_count": 4,
-  "updated_at": 1796335516
+  "part_count": 5,
+  "updated_at": 1796350952
 }
