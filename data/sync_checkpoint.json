@@ -6658,12 +6658,12 @@
     "/蓝奏云优享版/书库3/海废破/HT/2019/2019年6月海棠",
     "/蓝奏云优享版/书库3/海废破/HT/2019/2019年2月海棠"
   ],
-  "total_synced_books": 740207,
+  "total_synced_books": 740225,
   "bucket_state": {
     "parent_dir": "/蓝奏云收录",
     "level1_idx": 9,
     "level2_idx": 21,
-    "current_file_count": 2662,
+    "current_file_count": 2666,
     "current_folder_fid": "89e7abc7f47d46cdade9de41e648e11c",
     "parent_fid": "c5236a85d174467683306f3fafa1d467",
     "level1_fid": "98ecd0fe7de348cf8a1273144563e61b"
