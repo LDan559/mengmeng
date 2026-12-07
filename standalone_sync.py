@@ -1431,8 +1431,8 @@ def write_github_step_summary(res: dict):
 
 def execute_sync(
     quark_cookie: str,
-    alist_url: str = "http://117.72.126.143:5244",
-    alist_pwd: str = "luankexu.1",
+    alist_url: str = "",
+    alist_pwd: str = "",
     alist_path: str = "/蓝奏云优享版",
     parent_dir: str = "/蓝奏云收录",
     bucket_size: int = 3000,
@@ -1976,8 +1976,8 @@ def auto_retry_failed_books(
 
 def execute_retry_failed(
     quark_cookie: str,
-    alist_url: str = "http://117.72.126.143:5244",
-    alist_pwd: str = "luankexu.1",
+    alist_url: str = "",
+    alist_pwd: str = "",
     parent_dir: str = "/蓝奏云收录",
     bucket_size: int = 3000,
     delay: float = 0.1,
