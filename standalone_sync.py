@@ -92,28 +92,47 @@ class QuarkClient:
         return False, f"请求异常: {last_err}"
 
     def list_folder_contents(self, parent_fid: str, cookie: str) -> list:
+        """分页拉取指定夸克目录下的全部条目 (使用真实分页参数 _page/_size/_sort)"""
         base_url = "https://drive-pc.quark.cn/1/clouddrive/file/sort?pr=ucpro&fr=pc&uc_param_str="
         h = dict(self.headers)
         h["Cookie"] = cookie.strip()
-        st, num = 0, 200
+        page_size = 50
+        max_pages = 200
         all_items = []
-        for _ in range(50):
+        seen_fids = set()
+        for page in range(1, max_pages + 1):
             try:
-                url = f"{base_url}&pdir_fid={parent_fid}&st={st}&num={num}"
-                resp = self.session.get(url, headers=h, timeout=30)
+                query = (
+                    f"pdir_fid={parent_fid}&_page={page}&_size={page_size}"
+                    f"&_fetch_total=1&_fetch_sub_dirs=0&_sort=file_type:asc,updated_at:desc"
+                )
+                resp = self.session.get(f"{base_url}&{query}", headers=h, timeout=30)
                 data = resp.json()
-                if data.get("code") != 0:
-                    url = f"{base_url}&parent_id={parent_fid}&st={st}&num={num}"
-                    resp = self.session.get(url, headers=h, timeout=30)
+                if data.get("code") not in (0, 31004, 401):
+                    alt_query = (
+                        f"parent_id={parent_fid}&_page={page}&_size={page_size}"
+                        f"&_fetch_total=1&_fetch_sub_dirs=0&_sort=file_type:asc,updated_at:desc"
+                    )
+                    resp = self.session.get(f"{base_url}&{alt_query}", headers=h, timeout=30)
                     data = resp.json()
                 if data.get("code") == 0:
                     items = data.get("data", {}).get("list", [])
                     if not items:
                         break
-                    all_items.extend(items)
-                    total = data.get("data", {}).get("total", 0)
-                    st += len(items)
-                    if st >= total or len(items) < num:
+                    new_in_page = 0
+                    for item in items:
+                        fid = item.get("fid")
+                        if fid and fid not in seen_fids:
+                            seen_fids.add(fid)
+                            new_in_page += 1
+                            all_items.append(item)
+                        elif not fid:
+                            all_items.append(item)
+                    if new_in_page == 0:
+                        break
+                    meta = data.get("metadata") or {}
+                    total = meta.get("_total") or data.get("data", {}).get("total") or 0
+                    if (total and len(all_items) >= total) or len(items) < page_size:
                         break
                 else:
                     break
