@@ -1292,6 +1292,7 @@ class FailedBooksRecorder:
                     "path": full_path,
                     "reason": reason,
                     "retry_count": 0,
+                    "auto_retried": False,
                     "status": "PENDING_RETRY",
                     "t": int(time.time()),
                     "time_str": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1302,8 +1303,13 @@ class FailedBooksRecorder:
             except Exception as e:
                 logger.warning(f"记录失败书籍台账异常: {e}")
 
-    def get_pending_retry(self, max_items: int = 50) -> list:
-        """获取等待自动补漏重试的书籍 (排除确认死链)"""
+    def get_recorded_paths(self) -> set:
+        """获取所有已登记失败台账的文件路径集合 (线程安全拷贝)"""
+        with self._lock:
+            return set(self._recorded_paths)
+
+    def get_pending_retry(self, max_items: int = 0) -> list:
+        """获取等待全量收尾自动打捞的书籍 (排除确认死链与已自动打捞过的条目)"""
         pending = []
         with self._lock:
             if not os.path.exists(self.failed_path):
@@ -1316,9 +1322,13 @@ class FailedBooksRecorder:
                             continue
                         try:
                             d = json.loads(line)
-                            if d.get("status") != "DEAD_LINK" and d.get("retry_count", 0) < 2:
+                            if (
+                                d.get("status") != "DEAD_LINK"
+                                and not d.get("auto_retried", False)
+                                and d.get("retry_count", 0) < 2
+                            ):
                                 pending.append(d)
-                                if len(pending) >= max_items:
+                                if max_items > 0 and len(pending) >= max_items:
                                     break
                         except Exception:
                             pass
@@ -1430,20 +1440,16 @@ def execute_sync(
     idx_recorder = IndexRecorder(INDEX_FILE)
     failed_recorder = FailedBooksRecorder(FAILED_FILE)
     synced_paths, synced_titles = idx_recorder.load_synced_records()
+    failed_paths = failed_recorder.get_recorded_paths()
 
-    failed_dir_set = {
-        os.path.dirname(item.get("path", ""))
-        for item in failed_recorder.load_all()
-        if item.get("status") != "DEAD_LINK" and item.get("path")
-    }
     raw_completed_dirs = chk_mgr.data.get("completed_dirs") or []
-    active_completed_dirs = set() if full_scan else (set(raw_completed_dirs) - failed_dir_set)
+    active_completed_dirs = set() if full_scan else set(raw_completed_dirs)
 
     logger.info("==================================================")
     logger.info(f"启动多线程全速云端搬运: 网盘 [{nick}] (并发: {concurrency} 线程)")
     logger.info(f"目标 Alist 服务: {alist_url} (目录: {alist_path})")
     logger.info(f"【直通全量模式】零敏感词拦截、零书名去重，蓝奏云全量文件 100% 完整搬运！")
-    logger.info(f"历史断点已同步台账: 共 {len(synced_paths) or len(synced_titles)} 条")
+    logger.info(f"历史断点已同步台账: 共 {len(synced_paths) or len(synced_titles)} 条 | 失败台账跳过: {len(failed_paths)} 条")
     logger.info(
         f"已归档可跳过末端目录: {len(raw_completed_dirs)} 个"
         + (" (当前开启强制全量巡检模式，将重扫全部目录)" if full_scan else "")
@@ -1480,12 +1486,12 @@ def execute_sync(
         if not scan_ok:
             scan_had_error[0] = True
             return
-        if stop_event.is_set() or has_subdirs or book_count == 0 or dir_path in failed_dir_set:
+        if stop_event.is_set() or has_subdirs or book_count == 0:
             return
         flush_now = False
         with dir_lock:
             dir_scan_finished.add(dir_path)
-            if dir_pending_counts[dir_path] == 0 and dir_failed_counts[dir_path] == 0:
+            if dir_pending_counts[dir_path] == 0:
                 pending_completed_buffer.append(dir_path)
                 flush_now = len(pending_completed_buffer) >= 50
         if flush_now:
@@ -1543,7 +1549,7 @@ def execute_sync(
                 with dir_lock:
                     if dir_pending_counts[f_dir] > 0:
                         dir_pending_counts[f_dir] -= 1
-                    if f_dir in dir_scan_finished and dir_pending_counts[f_dir] == 0 and dir_failed_counts[f_dir] == 0:
+                    if f_dir in dir_scan_finished and dir_pending_counts[f_dir] == 0:
                         pending_completed_buffer.append(f_dir)
                         flush_dir = len(pending_completed_buffer) >= 50
                 if flush_dir:
@@ -1583,19 +1589,26 @@ def execute_sync(
                     time.sleep(delay + random.uniform(0.01, 0.05))
 
             except Exception as ex:
+                flush_dir = False
                 with dir_lock:
                     if dir_pending_counts[f_dir] > 0:
                         dir_pending_counts[f_dir] -= 1
                     dir_failed_counts[f_dir] += 1
+                    if f_dir in dir_scan_finished and dir_pending_counts[f_dir] == 0:
+                        pending_completed_buffer.append(f_dir)
+                        flush_dir = len(pending_completed_buffer) >= 50
                 with stat_lock:
                     fail_cnt += 1
                     consecutive_fails += 1
                     logger.error(f"[线程{worker_id}] 搬运异常 《{title}》: {ex}")
-                    # 自动登记失败书籍台账，确保持久化留存
+                    # 自动登记失败书籍台账，确保持久化留存（并同步跳过集合，避免本轮/下轮重复重试）
                     failed_recorder.record(title, f_path, str(ex))
+                    failed_paths.add(f_path)
                     if consecutive_fails >= 25:
                         logger.error(f"连续失败 {consecutive_fails} 本，安全熔断退出等待下一轮接力。")
                         stop_event.set()
+                if flush_dir:
+                    _flush_completed_dirs(force=False)
                 time.sleep(1.0)
 
             finally:
@@ -1613,6 +1626,7 @@ def execute_sync(
     is_all_files_exhausted = False
     sentinels_sent = False
     skipped_synced_count = 0
+    skipped_failed_count = 0
     scanned_total_count = 0
     scan_threads = min(6, max(2, concurrency // 2))
 
@@ -1650,6 +1664,12 @@ def execute_sync(
                 skipped_synced_count += 1
                 if skipped_synced_count % 3000 == 0:
                     logger.info(f"断点跳过已搬运文件... (已跳过 {skipped_synced_count} 本已搬运书籍 | 当前目录: {f_dir})")
+                continue
+
+            if f_path in failed_paths:
+                skipped_failed_count += 1
+                if skipped_failed_count == 1 or skipped_failed_count % 500 == 0:
+                    logger.info(f"跳过已登记失败台账书籍... (已跳过 {skipped_failed_count} 本待全量完结后统一打捞 | 当前目录: {f_dir})")
                 continue
 
             # 发现网盘未收录的新小说，先计入目录未完成数，再阻塞放入并发搬运队列
@@ -1717,32 +1737,50 @@ def execute_sync(
     # 将本批次确认完结的末端目录落盘保存
     _flush_completed_dirs(force=True)
 
-    # 全自动补漏环节：若运行时间未耗尽则尝试打捞，若时间已到则留存至下批次
-    if time.time() - start_time < max_seconds:
-        recovered_cnt = auto_retry_failed_books(
-            quark_cookie=quark_cookie,
-            alist_url=alist_url,
-            alist_pwd=alist_pwd,
-            bucket_mgr=bucket_mgr,
-            idx_recorder=idx_recorder,
-            failed_recorder=failed_recorder,
-            chk_mgr=chk_mgr,
-            delay=delay
-        )
-        success_cnt += recovered_cnt
+    # 全部目录搬运完毕后统一自动打捞一次；接力途中仅登记台账跳过，绝不反复重捞旧账
+    retry_incomplete = False
+    if is_all_files_exhausted:
+        pending_auto_retry = failed_recorder.get_pending_retry(max_items=0)
+        if pending_auto_retry:
+            if time.time() - start_time < max_seconds:
+                recovered_cnt, remaining_auto_cnt = auto_retry_failed_books(
+                    quark_cookie=quark_cookie,
+                    alist_url=alist_url,
+                    alist_pwd=alist_pwd,
+                    bucket_mgr=bucket_mgr,
+                    idx_recorder=idx_recorder,
+                    failed_recorder=failed_recorder,
+                    chk_mgr=chk_mgr,
+                    delay=delay,
+                    concurrency=min(4, max(1, concurrency)),
+                    start_time=start_time,
+                    max_seconds=max_seconds,
+                    synced_paths=synced_paths,
+                    synced_titles=synced_titles
+                )
+                success_cnt += recovered_cnt
+                if remaining_auto_cnt > 0:
+                    retry_incomplete = True
+            else:
+                retry_incomplete = True
+                logger.info("全量目录已搬运完毕，但本批次运行时间已达到上限，将自动接力最后一轮完成失败书籍的统一打捞。")
     else:
-        logger.info("本批次运行时间已达到设定上限，剩余失败书籍将安全留存台账，留待下一轮接力时继续打捞。")
+        total_failed_recorded = len(failed_recorder.load_all())
+        if total_failed_recorded > 0:
+            logger.info(
+                f"本批次仍有未搬运目录，已跳过并安全记录失败台账（累计 {total_failed_recorded} 本），"
+                "将在全部目录搬运完毕后统一自动打捞一次。"
+            )
 
-    # 保存最终剩余断点
+    # 保存最终剩余断点与最新分桶状态
     with stat_lock:
         remainder = success_cnt % 10
         if remainder > 0:
             chk_mgr.record_success(chk_mgr.data.get("last_success_title", ""), last_saved_path[0], bucket_mgr, increment=remainder)
-        else:
-            chk_mgr.save()
 
     b_state = bucket_mgr.export_state()
     total_synced_now = len(synced_titles)
+    chk_mgr.data["bucket_state"] = b_state
     chk_mgr.data["total_synced_books"] = total_synced_now
     chk_mgr.save()
     logger.info(f"==================================================")
@@ -1752,13 +1790,16 @@ def execute_sync(
     logger.info(f"==================================================")
 
     need_relay = False
-    if is_all_files_exhausted:
+    if is_all_files_exhausted and not retry_incomplete:
         final_status = "ALL_FINISHED"
-        logger.info("恭喜！蓝奏云中全部小说文件已全部搬运并补漏完毕！系统已彻底全部收工。")
+        logger.info("恭喜！蓝奏云中全部小说文件已全部搬运并统一补漏完毕！系统已彻底全部收工。")
     else:
         final_status = "NEED_RELAY"
         need_relay = True
-        logger.info("本批次任务平稳收工，后续仍有未搬运书籍，准备自动接力拉起下一批任务...")
+        if is_all_files_exhausted and retry_incomplete:
+            logger.info("全部目录已搬运完毕，剩余未打捞完的失败书籍将自动接力下一轮收尾打捞...")
+        else:
+            logger.info("本批次任务平稳收工，后续仍有未搬运书籍，准备自动接力拉起下一批任务...")
 
     if os.environ.get("GITHUB_OUTPUT"):
         try:
@@ -1793,68 +1834,125 @@ def auto_retry_failed_books(
     idx_recorder: IndexRecorder,
     failed_recorder: FailedBooksRecorder,
     chk_mgr: SyncCheckpointManager,
-    delay: float = 0.1
-) -> int:
-    """每批次末尾全自动打捞补漏：重新尝试偶发网络抖动失败的书籍 (自动静默运行，无需人工干预)"""
-    pending = failed_recorder.get_pending_retry(max_items=30)
+    delay: float = 0.1,
+    concurrency: int = 4,
+    start_time: float = None,
+    max_seconds: int = 18000,
+    synced_paths: set = None,
+    synced_titles: set = None
+) -> tuple[int, int]:
+    """全量搬运完结后统一自动打捞一次：多线程并发重试历史失败书籍，每本最多自动打捞一次"""
+    pending = failed_recorder.get_pending_retry(max_items=0)
     if not pending:
-        return 0
+        return 0, 0
 
+    total_pending = len(pending)
     logger.info("--------------------------------------------------")
-    logger.info(f"触发全自动补漏环节: 检测到 {len(pending)} 本待打捞书籍，正在重新尝试搬运...")
+    logger.info(f"触发全量完结统一打捞环节: 共检测到 {total_pending} 本待打捞书籍，开始并发打捞 (线程数: {min(concurrency, total_pending)})...")
 
-    w_quark = QuarkClient()
-    w_alist = AlistClient(url=alist_url, pwd=alist_pwd)
+    task_q = queue.Queue()
+    for item in pending:
+        task_q.put(item)
+
+    stop_retry = threading.Event()
+    bucket_lock = threading.Lock()
+    state_lock = threading.Lock()
     success_paths = set()
     failed_updates = {}
-    recovered_cnt = 0
+    recovered_cnt = [0]
+    processed_cnt = [0]
 
-    for item in pending:
-        title = item.get("title", "")
-        f_path = item.get("path", "")
-        f_name = os.path.basename(f_path) or f"{title}.txt"
-        cur_retry = item.get("retry_count", 0) + 1
+    def _retry_worker(wid: int):
+        w_quark = QuarkClient()
+        w_alist = AlistClient(url=alist_url, pwd=alist_pwd)
 
-        try:
-            time.sleep(delay)
-            content = w_alist.download_file(f_path)
-            target_fid = bucket_mgr.get_or_create_bucket_fid(w_quark, quark_cookie)
-            fid = w_quark.upload_data(target_fid, f_name, content, quark_cookie)
-            if not fid:
-                raise RuntimeError("未返回有效的夸克 FID")
+        while not stop_retry.is_set():
+            if start_time is not None and (time.time() - start_time >= max_seconds):
+                stop_retry.set()
+                break
+            try:
+                item = task_q.get(timeout=0.5)
+            except queue.Empty:
+                break
 
-            low_name = f_name.lower()
-            fmt = "zip" if low_name.endswith(".zip") else ("epub" if low_name.endswith(".epub") else "txt")
-            idx_recorder.record(title=title, fid=fid, format_type=fmt, path=f_path)
+            title = item.get("title", "")
+            f_path = item.get("path", "")
+            f_name = os.path.basename(f_path) or f"{title}.txt"
+            cur_retry = item.get("retry_count", 0) + 1
 
-            bucket_mgr.current_count += 1
-            success_paths.add(f_path)
-            recovered_cnt += 1
-            logger.info(f"全自动打捞成功 ({recovered_cnt}/{len(pending)}): 《{title}》 FID: {fid}")
+            try:
+                if delay > 0:
+                    time.sleep(delay)
+                content = w_alist.download_file(f_path)
+                with bucket_lock:
+                    target_fid = bucket_mgr.get_or_create_bucket_fid(w_quark, quark_cookie)
+                fid = w_quark.upload_data(target_fid, f_name, content, quark_cookie)
+                if not fid:
+                    raise RuntimeError("未返回有效的夸克 FID")
 
-        except Exception as ex:
-            err_str = str(ex)
-            is_dead = ("object not found" in err_str.lower() or "404" in err_str or cur_retry >= 2)
-            failed_updates[f_path] = {
-                "retry_count": cur_retry,
-                "reason": err_str,
-                "status": "DEAD_LINK" if is_dead else "PENDING_RETRY",
-                "last_retry_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            }
-            if is_dead:
-                logger.warning(f"全自动补漏确认为源端死链 (已归档): 《{title}》 - {err_str}")
-            else:
-                logger.warning(f"全自动打捞重试仍未成功 《{title}》: {err_str}")
+                low_name = f_name.lower()
+                fmt = "zip" if low_name.endswith(".zip") else ("epub" if low_name.endswith(".epub") else "txt")
+                idx_recorder.record(title=title, fid=fid, format_type=fmt, path=f_path)
+
+                with state_lock:
+                    bucket_mgr.current_count += 1
+                    success_paths.add(f_path)
+                    if synced_paths is not None:
+                        synced_paths.add(f_path)
+                    if synced_titles is not None and title:
+                        synced_titles.add(title)
+                    recovered_cnt[0] += 1
+                    processed_cnt[0] += 1
+                    logger.info(f"[统一打捞-{wid}] 成功补录 ({recovered_cnt[0]}/{total_pending}): 《{title}》 FID: {fid}")
+
+            except Exception as ex:
+                err_str = str(ex)
+                is_dead = (
+                    "object not found" in err_str.lower()
+                    or "404" in err_str
+                    or "空内容(0字节)" in err_str
+                    or cur_retry >= 2
+                )
+                with state_lock:
+                    processed_cnt[0] += 1
+                    failed_updates[f_path] = {
+                        "retry_count": cur_retry,
+                        "auto_retried": True,
+                        "reason": err_str,
+                        "status": "DEAD_LINK" if is_dead else "PENDING_RETRY",
+                        "last_retry_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    }
+                    if is_dead:
+                        logger.warning(f"[统一打捞-{wid}] 确认为不可用资源/死链 (已归档不再自动重试): 《{title}》 - {err_str}")
+                    else:
+                        logger.warning(f"[统一打捞-{wid}] 打捞仍未成功 (已标记完成本轮自动打捞): 《{title}》 - {err_str}")
+            finally:
+                task_q.task_done()
+
+    workers = []
+    worker_num = min(max(1, concurrency), total_pending)
+    for wid in range(1, worker_num + 1):
+        t = threading.Thread(target=_retry_worker, args=(wid,), daemon=True)
+        t.start()
+        workers.append(t)
+
+    for t in workers:
+        t.join()
 
     if success_paths or failed_updates:
         failed_recorder.update_records(success_paths, failed_updates)
-        if recovered_cnt > 0:
-            chk_mgr.data["total_synced_books"] = chk_mgr.data.get("total_synced_books", 0) + recovered_cnt
+        if recovered_cnt[0] > 0:
+            chk_mgr.data["bucket_state"] = bucket_mgr.export_state()
+            chk_mgr.data["total_synced_books"] = chk_mgr.data.get("total_synced_books", 0) + recovered_cnt[0]
             chk_mgr.save()
 
-    logger.info(f"全自动补漏环节结束: 成功补录 {recovered_cnt} 本 | 待下次或确认为死链 {len(pending) - recovered_cnt} 本")
+    remaining_unprocessed = max(0, total_pending - processed_cnt[0])
+    logger.info(
+        f"全量统一打捞环节结束: 成功补录 {recovered_cnt[0]} 本 | "
+        f"仍失败/确认死链 {len(failed_updates)} 本 | 未及处理 {remaining_unprocessed} 本"
+    )
     logger.info("--------------------------------------------------")
-    return recovered_cnt
+    return recovered_cnt[0], remaining_unprocessed
 
 
 def execute_retry_failed(
