@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-蓝奏云(Alist) 到 专属夸克网盘 独立多线程全速云端中转工具 (Concurrent & Indexed Sync)
+蓝奏云优享版直连 到 专属夸克网盘 独立多线程全速云端中转工具 (Concurrent & Indexed Sync)
 ================================================================================
 本脚本为独立自包含版本，专为 GitHub Actions 云端全速运转设计：
+- 原生直连蓝奏云优享版 (ilanzou.com)，账号密码自动登录续期，边翻页边搬运；
 - 零私有业务代码泄露风险（公开安全）；
-- 仅依赖 requests 基础库，秒速启动；
-- 10 线程高并发流水线传输，提速 15~20 倍；
-- 单本下载/上传自动重试 3 次，消除跨国网络抖动导致的连接切断；
-- 实时输出轻量级索引文件 (data/synced_index.jsonl)，供机器人 1 秒内免扫描导入；
+- 仅依赖 requests 基础库（内置纯 Python AES-128-ECB 加密），秒速启动；
+- 多线程高并发流水线传输，单本下载/上传自动重试 3 次，消除跨国网络抖动；
+- 实时输出轻量级索引文件 (data/synced_index_001.jsonl.gz)，供机器人 1 秒内免扫描导入；
 - 具备两级分桶、断点持久化与安全熔断机制。
 """
 
@@ -44,9 +44,80 @@ MANIFEST_FILE = os.environ.get("SYNC_MANIFEST_FILE", "data/index_manifest.json")
 FAILED_FILE = os.environ.get("SYNC_FAILED_FILE", "data/failed_books.jsonl")
 
 # 默认配置（支持通过环境变量或 Secrets 动态传入，代码中不包含任何敏感明文）
-DEFAULT_ALIST_URL = ""
-DEFAULT_ALIST_PWD = ""
 DEFAULT_QUARK_COOKIE = ""
+BOOK_EXTENSIONS = (".txt", ".epub", ".zip", ".mobi", ".azw3", ".pdf", ".azw", ".rar", ".7z")
+
+
+# ==================== 纯 Python AES-128-ECB (零第三方加密依赖) ====================
+_AES_SBOX = (
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
+)
+_AES_RCON = (0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36)
+
+
+def _aes_xtime(a: int) -> int:
+    return ((a << 1) ^ 0x1b) & 0xff if (a & 0x80) else (a << 1)
+
+
+def _aes_key_expansion_128(key: bytes) -> list:
+    w = [list(key[i * 4:(i + 1) * 4]) for i in range(4)]
+    for i in range(4, 44):
+        temp = list(w[i - 1])
+        if i % 4 == 0:
+            temp = [
+                _AES_SBOX[temp[1]] ^ _AES_RCON[i // 4 - 1],
+                _AES_SBOX[temp[2]],
+                _AES_SBOX[temp[3]],
+                _AES_SBOX[temp[0]],
+            ]
+        w.append([w[i - 4][j] ^ temp[j] for j in range(4)])
+    return [sum((w[r * 4 + c] for c in range(4)), []) for r in range(11)]
+
+
+def _aes128_ecb_encrypt_hex(plaintext: str, key: bytes = b"lanZouY-disk-app") -> str:
+    """使用 AES-128-ECB + PKCS7 填充加密字符串并返回小写 Hex 编码"""
+    raw = plaintext.encode("utf-8")
+    pad_len = 16 - (len(raw) % 16)
+    padded = raw + bytes([pad_len]) * pad_len
+    rks = _aes_key_expansion_128(key)
+    out = bytearray()
+    for offset in range(0, len(padded), 16):
+        s = list(padded[offset:offset + 16])
+        for i in range(16):
+            s[i] ^= rks[0][i]
+        for rnd in range(1, 11):
+            s = [_AES_SBOX[b] for b in s]
+            s[1], s[5], s[9], s[13] = s[5], s[9], s[13], s[1]
+            s[2], s[6], s[10], s[14] = s[10], s[14], s[2], s[6]
+            s[3], s[7], s[11], s[15] = s[15], s[3], s[7], s[11]
+            if rnd < 10:
+                for c in range(4):
+                    a = s[c * 4:(c + 1) * 4]
+                    t = a[0] ^ a[1] ^ a[2] ^ a[3]
+                    u = a[0]
+                    s[c * 4 + 0] ^= t ^ _aes_xtime(a[0] ^ a[1])
+                    s[c * 4 + 1] ^= t ^ _aes_xtime(a[1] ^ a[2])
+                    s[c * 4 + 2] ^= t ^ _aes_xtime(a[2] ^ a[3])
+                    s[c * 4 + 3] ^= t ^ _aes_xtime(a[3] ^ u)
+            for i in range(16):
+                s[i] ^= rks[rnd][i]
+        out.extend(s)
+    return bytes(out).hex()
 
 
 
@@ -470,141 +541,363 @@ class QuarkClient:
                 raise RuntimeError(f"夸克完成确认失败: {err_m}")
 
 
-class AlistClient:
-    """独立 Alist 客户端"""
-    def __init__(self, url: str, pwd: str = "", session: requests.Session = None):
-        self.url = url.rstrip("/")
-        self.pwd = pwd
-        self.token = ""
-        self.token_expire = 0
-        self.session = session or requests.Session()
+class ILanZouClient:
+    """蓝奏云优享版 (ilanzou.com) 原生直连客户端 (线程安全，流式分页，支持账密自动登录续期)"""
+
+    SECRET = b"lanZouY-disk-app"
+    DEV_VERSION = "125"
+    SITE_URL = "https://www.ilanzou.com"
+    USER_AGENT = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+    )
+
+    def __init__(
+        self,
+        username: str = "",
+        password: str = "",
+        api_base: str = "https://api.ilanzou.com",
+        token: str = "",
+        uuid: str = "",
+    ):
+        self.username = (username or "").strip()
+        self.password = (password or "").strip()
+        self.api_base = (api_base or "https://api.ilanzou.com").strip().rstrip("/")
+        self.token = (token or "").strip()
+        self.uuid = (uuid or "").strip()
+        self.user_id = ""
+        self.account = ""
+        self._auth_lock = threading.Lock()
+        self._local = threading.local()
+
+    def _get_session(self) -> requests.Session:
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            self._local.session = sess
+        return sess
+
+    def _headers(self) -> dict:
+        return {
+            "Origin": self.SITE_URL,
+            "Referer": f"{self.SITE_URL}/",
+            "User-Agent": self.USER_AGENT,
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        }
+
+    def _build_query(self, proved: bool = True, extra_params: dict = None) -> tuple[str, int]:
+        ts_ms = int(time.time() * 1000)
+        ts_enc = _aes128_ecb_encrypt_hex(str(ts_ms), self.SECRET)
+        pairs = [
+            ("uuid", self.uuid),
+            ("devType", "6"),
+            ("devCode", self.uuid),
+            ("devModel", "chrome"),
+            ("devVersion", self.DEV_VERSION),
+            ("appVersion", ""),
+            ("timestamp", ts_enc),
+        ]
+        if proved:
+            pairs.append(("appToken", self.token))
+        pairs.append(("extra", "2"))
+        if extra_params:
+            for k, v in extra_params.items():
+                pairs.append((str(k), str(v)))
+        query = "&".join(f"{quote(k, safe='')}={quote(v, safe='')}" for k, v in pairs)
+        return query, ts_ms
+
+    def _ensure_uuid(self):
+        if self.uuid:
+            return
+        with self._auth_lock:
+            if self.uuid:
+                return
+            sess = self._get_session()
+            query, _ = self._build_query(proved=False)
+            resp = sess.get(f"{self.api_base}/unproved/getUuid?{query}", headers=self._headers(), timeout=20)
+            data = resp.json()
+            if data.get("code") != 200 or not data.get("uuid"):
+                raise RuntimeError(f"获取蓝奏云优享版 UUID 失败: {data}")
+            self.uuid = str(data["uuid"])
+
+    def _login_locked(self) -> str:
+        if not self.username or not self.password:
+            raise RuntimeError("未配置蓝奏云优享版账号或密码，且当前 appToken 已失效。")
+        sess = self._get_session()
+        if not self.uuid:
+            query_u, _ = self._build_query(proved=False)
+            resp_u = sess.get(f"{self.api_base}/unproved/getUuid?{query_u}", headers=self._headers(), timeout=20)
+            du = resp_u.json()
+            if du.get("code") == 200 and du.get("uuid"):
+                self.uuid = str(du["uuid"])
+
+        query, _ = self._build_query(proved=False)
+        headers = self._headers()
+        headers["Content-Type"] = "application/json;charset=UTF-8"
+        resp = sess.post(
+            f"{self.api_base}/unproved/login?{query}",
+            headers=headers,
+            json={"loginName": self.username, "loginPwd": self.password},
+            timeout=25,
+        )
+        data = resp.json()
+        if data.get("code") != 200:
+            raise RuntimeError(f"蓝奏云优享版登录失败 ({data.get('code')}): {data.get('msg')}")
+        app_token = (data.get("data") or {}).get("appToken", "")
+        if not app_token:
+            raise RuntimeError(f"蓝奏云优享版登录未返回 appToken: {data}")
+        self.token = str(app_token)
+        return self.token
+
+    def _fetch_account_map(self):
+        data = self._request("/proved/user/account/map", method="GET", proved=True)
+        m = data.get("map") or data.get("data") or {}
+        uid = str(m.get("userId") or "")
+        if not uid:
+            raise RuntimeError(f"未获取到蓝奏云优享版 userId: {data}")
+        self.user_id = uid
+        self.account = str(m.get("account") or self.username or "")
 
     def get_token(self, force: bool = False) -> str:
-        if self.token and time.time() < self.token_expire and not force:
-            return self.token
-        try:
-            resp = self.session.post(
-                f"{self.url}/api/auth/login",
-                json={"username": "admin", "password": self.pwd},
-                timeout=15
-            )
-            d = resp.json()
-            if d.get("code") == 200:
-                self.token = d.get("data", {}).get("token", "")
-                self.token_expire = time.time() + 7200
-                return self.token
-        except Exception as e:
-            logger.warning(f"Alist 获取 Token 异常: {e}")
-        return ""
+        self._ensure_uuid()
+        with self._auth_lock:
+            if force or not self.token:
+                self._login_locked()
+        if force or not self.user_id:
+            self._fetch_account_map()
+        return self.token
 
-    def download_file(self, full_path: str) -> bytes:
-        """带自动 3 次重试、智能浏览器伪装与双通道兜底的稳健下载机制"""
+    def _request(
+        self,
+        pathname: str,
+        method: str = "GET",
+        proved: bool = True,
+        extra_params: dict = None,
+        json_body: dict = None,
+        timeout: int = 35,
+    ) -> dict:
+        self._ensure_uuid()
+        if proved and not self.token:
+            with self._auth_lock:
+                if not self.token:
+                    self._login_locked()
+
         last_err = None
+        sess = self._get_session()
+        auth_refreshed = False
+
+        for attempt in range(1, 5):
+            token_before = self.token
+            query, _ = self._build_query(proved=proved, extra_params=extra_params)
+            url = f"{self.api_base}{pathname}?{query}"
+            headers = self._headers()
+            if json_body is not None:
+                headers["Content-Type"] = "application/json;charset=UTF-8"
+
+            try:
+                resp = sess.request(method, url, headers=headers, json=json_body, timeout=timeout)
+                if resp.status_code >= 500:
+                    raise RuntimeError(f"HTTP {resp.status_code}")
+                data = resp.json()
+            except Exception as e:
+                last_err = e
+                time.sleep(min(4.0, 1.0 * attempt))
+                continue
+
+            code = data.get("code")
+            if code == 200:
+                return data
+
+            msg = data.get("msg", "未知错误")
+            if proved and code in (-1, -2) and not auth_refreshed:
+                auth_refreshed = True
+                with self._auth_lock:
+                    if self.token == token_before or not self.token:
+                        self._login_locked()
+                continue
+
+            last_err = RuntimeError(f"接口 {pathname} 失败 ({code}): {msg}")
+            if code in (429, 500, 502, 503):
+                time.sleep(min(5.0, 1.5 * attempt))
+                continue
+            break
+
+        raise RuntimeError(f"蓝奏云优享版请求失败 ({pathname}): {last_err}")
+
+    def _list_folder_page(self, folder_id: str, offset: int = 1, limit: int = 60) -> dict:
+        return self._request(
+            "/proved/record/file/list",
+            method="GET",
+            proved=True,
+            extra_params={"offset": offset, "limit": limit, "folderId": folder_id, "type": 0},
+            timeout=35,
+        )
+
+    def resolve_folder_id(self, root_path: str) -> str:
+        clean = "/" + "/".join(p for p in (root_path or "/").split("/") if p)
+        if clean == "/":
+            return "0"
+        curr_fid = "0"
+        for part in [p for p in clean.split("/") if p]:
+            found_fid = None
+            offset = 1
+            while True:
+                data = self._list_folder_page(curr_fid, offset=offset, limit=60)
+                items = data.get("list") or []
+                for item in items:
+                    if item.get("fileType") == 2 and (item.get("folderName") or "").strip() == part:
+                        found_fid = str(item.get("folderId"))
+                        break
+                if found_fid is not None:
+                    break
+                total_page = int(data.get("totalPage") or 0)
+                resp_offset = int(data.get("offset") or offset)
+                if not items or (total_page > 0 and resp_offset >= total_page) or (total_page == 0 and len(items) < 60):
+                    break
+                offset += 1
+            if found_fid is None:
+                raise RuntimeError(f"蓝奏云优享版中未找到目录: {clean} (缺失节点: {part})")
+            curr_fid = found_fid
+        return curr_fid
+
+    def resolve_file_id_by_path(self, full_path: str) -> str:
+        parts = [p for p in (full_path or "").split("/") if p]
+        if not parts:
+            raise RuntimeError(f"无效文件路径: {full_path}")
+        parent_path = "/" + "/".join(parts[:-1]) if len(parts) > 1 else "/"
+        target_name = parts[-1]
+        parent_fid = self.resolve_folder_id(parent_path)
+        offset = 1
+        while True:
+            data = self._list_folder_page(parent_fid, offset=offset, limit=60)
+            items = data.get("list") or []
+            for item in items:
+                if item.get("fileType") != 2 and (item.get("fileName") or "").strip() == target_name:
+                    fid = item.get("fileId")
+                    if fid:
+                        return str(fid)
+            total_page = int(data.get("totalPage") or 0)
+            resp_offset = int(data.get("offset") or offset)
+            if not items or (total_page > 0 and resp_offset >= total_page) or (total_page == 0 and len(items) < 60):
+                break
+            offset += 1
+        raise RuntimeError(f"蓝奏云优享版中未找到文件 (object not found): {full_path}")
+
+    def download_file(self, full_path: str, file_id: str = "") -> bytes:
+        """通过蓝奏云优享版 /unproved/file/redirect 获取 302 直链并流式下载文件字节"""
+        if not self.token or not self.user_id:
+            self.get_token()
+
+        resolved_id = str(file_id or "").strip()
+        if not resolved_id:
+            resolved_id = self.resolve_file_id_by_path(full_path)
+
+        last_err = None
+        sess = self._get_session()
         dl_headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "User-Agent": self.USER_AGENT,
             "Accept": "*/*",
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-            "Referer": "https://pc.woozooo.com/"
+            "Referer": f"{self.SITE_URL}/",
         }
 
         for attempt in range(1, 4):
             try:
-                token = self.get_token(force=(attempt > 1))
-                h = {"Authorization": token} if token else {}
-                resp = self.session.post(f"{self.url}/api/fs/get", headers=h, json={"path": full_path}, timeout=(15, 30))
-                d = resp.json()
-                if d.get("code") != 200:
-                    raise RuntimeError(f"获取直链失败: {d.get('message')}")
-                
-                data_obj = d.get("data", {})
-                raw_url = data_obj.get("raw_url")
-                sign = data_obj.get("sign", "")
+                token_before = self.token
+                ts_ms = int(time.time() * 1000)
+                ts_enc = _aes128_ecb_encrypt_hex(str(ts_ms), self.SECRET)
+                dl_id_enc = _aes128_ecb_encrypt_hex(f"{resolved_id}|{self.user_id}", self.SECRET)
+                auth_enc = _aes128_ecb_encrypt_hex(f"{resolved_id}|{ts_ms}", self.SECRET)
 
-                urls_to_try = []
-                if raw_url:
-                    urls_to_try.append(("直链", raw_url, None))
+                pairs = [
+                    ("uuid", self.uuid),
+                    ("devType", "6"),
+                    ("devCode", self.uuid),
+                    ("devModel", "chrome"),
+                    ("devVersion", self.DEV_VERSION),
+                    ("appVersion", ""),
+                    ("timestamp", ts_enc),
+                    ("appToken", self.token),
+                    ("enable", "0"),
+                    ("downloadId", dl_id_enc),
+                    ("auth", auth_enc),
+                ]
+                query = "&".join(f"{quote(k, safe='')}={quote(v, safe='')}" for k, v in pairs)
+                redirect_url = f"{self.api_base}/unproved/file/redirect?{query}"
 
-                encoded_path = "/".join(quote(part) for part in full_path.split("/") if part)
-                fallback_alist_url = f"{self.url}/d/{encoded_path}"
-                if sign:
-                    fallback_alist_url += f"?sign={sign}"
-                urls_to_try.append(("Alist国内中转", fallback_alist_url, token))
-
-                channel_errors = []
-                for channel_name, target_url, auth_token in urls_to_try:
+                r_resp = sess.get(redirect_url, headers=dl_headers, allow_redirects=False, timeout=30)
+                if r_resp.status_code not in (301, 302, 303, 307, 308):
+                    err_msg = f"HTTP {r_resp.status_code}"
                     try:
-                        dl_h = dict(dl_headers)
-                        if auth_token:
-                            dl_h["Authorization"] = auth_token
-                        dl_resp = self.session.get(target_url, headers=dl_h, timeout=(15, 60))
-                        if dl_resp.status_code == 200 and dl_resp.content:
-                            return dl_resp.content
-                        if dl_resp.status_code == 200:
-                            channel_errors.append(f"{channel_name}: HTTP 200 空内容(0字节)")
-                        else:
-                            snippet = ""
-                            try:
-                                ctype = dl_resp.headers.get("Content-Type", "").lower()
-                                if "text" in ctype or "json" in ctype or "xml" in ctype or "html" in ctype:
-                                    snippet = (dl_resp.text or "").strip().replace("\n", " ").replace("\r", " ")[:80]
-                            except Exception:
-                                pass
-                            err_msg = f"{channel_name}: HTTP {dl_resp.status_code}"
-                            if snippet:
-                                err_msg += f" ({snippet})"
-                            channel_errors.append(err_msg)
-                    except Exception as try_e:
-                        channel_errors.append(f"{channel_name}: {type(try_e).__name__}: {try_e}")
-                        continue
+                        j = r_resp.json()
+                        if j.get("code") in (-1, -2) and attempt < 3:
+                            with self._auth_lock:
+                                if self.token == token_before or not self.token:
+                                    self._login_locked()
+                            continue
+                        err_msg = f"code={j.get('code')}, msg={j.get('msg')}"
+                    except Exception:
+                        pass
+                    raise RuntimeError(f"直链重定向失败 ({err_msg})")
 
-                raise RuntimeError(" | ".join(channel_errors) if channel_errors else "无可用下载通道")
+                real_url = r_resp.headers.get("Location") or r_resp.headers.get("location")
+                if not real_url:
+                    raise RuntimeError("302 响应未包含 Location 直链")
+
+                with sess.get(real_url, headers=dl_headers, timeout=(20, 120), stream=True) as dl_resp:
+                    if dl_resp.status_code != 200:
+                        raise RuntimeError(f"直链下载 HTTP {dl_resp.status_code}")
+                    ctype = (dl_resp.headers.get("Content-Type") or "").lower()
+                    buf = bytearray()
+                    for chunk in dl_resp.iter_content(chunk_size=1024 * 1024):
+                        if chunk:
+                            buf.extend(chunk)
+                    if not buf:
+                        raise RuntimeError("HTTP 200 空内容(0字节)")
+                    if "application/json" in ctype and len(buf) < 2048:
+                        try:
+                            j_err = json.loads(buf.decode("utf-8", errors="ignore"))
+                            if isinstance(j_err, dict) and j_err.get("code") not in (None, 200, 0):
+                                raise RuntimeError(f"直链返回错误 JSON: {j_err}")
+                        except ValueError:
+                            pass
+                    return bytes(buf)
             except Exception as e:
                 last_err = e
                 if "object not found" in str(e).lower():
                     break
                 if attempt < 3:
                     time.sleep(2.0 * attempt)
-        raise RuntimeError(f"下载文件重试 3 次均失败 ({full_path}): {last_err}")
+
+        raise RuntimeError(f"直连下载重试 3 次均失败 ({full_path}): {last_err}")
 
     def list_files(
         self,
-        root_path: str,
+        root_path: str = "/",
         completed_dirs: set = None,
         on_dir_scanned=None,
         scan_concurrency: int = 4,
-        stop_event: threading.Event = None
+        stop_event: threading.Event = None,
+        sync_all_files: bool = False,
     ):
-        """支持已完结目录 0 请求跳过与多线程并发扫描目录树的 Alist 文件迭代器"""
-        dirs_queue = collections.deque([(root_path, 0)])
+        """流式分页并发遍历蓝奏云优享版目录树（每拉回 1 页立即投递搬运，避免超大目录超时）"""
+        if not self.token or not self.user_id:
+            self.get_token()
+
+        norm_root = "/" + "/".join(p for p in (root_path or "/").split("/") if p)
+        start_fid = self.resolve_folder_id(norm_root)
+
+        dirs_queue = collections.deque([(norm_root, start_fid, 0)])
         completed_set = set(completed_dirs or [])
-        token_lock = threading.Lock()
-        shared_token = [self.get_token()]
         queue_lock = threading.Lock()
         active_or_queued_dirs = [1]
         skipped_dirs_count = [0]
         result_queue = queue.Queue(maxsize=2000)
         internal_stop = threading.Event()
-        book_exts = (".txt", ".epub", ".zip", ".mobi", ".azw3", ".pdf", ".azw", ".rar", ".7z")
 
         def _should_stop() -> bool:
             return internal_stop.is_set() or (stop_event is not None and stop_event.is_set())
-
-        def _get_shared_token(session: requests.Session, force: bool = False) -> str:
-            with token_lock:
-                if shared_token[0] and not force:
-                    return shared_token[0]
-                try:
-                    resp = session.post(
-                        f"{self.url}/api/auth/login",
-                        json={"username": "admin", "password": self.pwd},
-                        timeout=15
-                    )
-                    d = resp.json()
-                    if d.get("code") == 200:
-                        shared_token[0] = d.get("data", {}).get("token", "")
-                except Exception:
-                    pass
-                return shared_token[0]
 
         def _put_result(item_tuple) -> bool:
             while not _should_stop():
@@ -616,13 +909,13 @@ class AlistClient:
             return False
 
         def _scanner_worker():
-            session = requests.Session()
             while not _should_stop():
                 curr_dir = None
+                curr_fid = "0"
                 depth = 0
                 with queue_lock:
                     if dirs_queue:
-                        curr_dir, depth = dirs_queue.popleft()
+                        curr_dir, curr_fid, depth = dirs_queue.popleft()
                     elif active_or_queued_dirs[0] <= 0:
                         break
                 if curr_dir is None:
@@ -645,55 +938,48 @@ class AlistClient:
                         if cnt == 1 or cnt % 200 == 0:
                             logger.info(f"【0请求极速跳过】已跳过 {cnt} 个已全量归档末端目录 (当前: {curr_dir})")
                     else:
-                        page = 1
-                        per_page = 200
-                        token = _get_shared_token(session, force=False)
+                        offset = 1
+                        limit = 60
                         while not _should_stop():
-                            h = {"Authorization": token} if token else {}
-                            payload = {"path": curr_dir, "page": page, "per_page": per_page, "refresh": False}
-                            data = None
-                            for _ in range(1, 4):
-                                if _should_stop():
-                                    break
-                                try:
-                                    resp = session.post(f"{self.url}/api/fs/list", headers=h, json=payload, timeout=35)
-                                    data = resp.json()
-                                    if data.get("code") == 200:
-                                        break
-                                    if data.get("code") in [401, 403]:
-                                        token = _get_shared_token(session, force=True)
-                                        h = {"Authorization": token} if token else {}
-                                except Exception:
-                                    pass
-                                time.sleep(1.0)
-
-                            if _should_stop():
+                            try:
+                                data = self._list_folder_page(curr_fid, offset=offset, limit=limit)
+                            except Exception as le:
+                                logger.warning(f"扫描目录失败 ({curr_dir}, offset={offset}): {le}")
                                 dir_scan_ok = False
                                 break
 
-                            if not data or data.get("code") != 200:
-                                dir_scan_ok = False
-                                break
-
-                            content = data.get("data", {})
-                            items = content.get("content") or []
-                            total = content.get("total", 0)
+                            items = data.get("list") or []
                             if not items:
                                 break
 
                             new_subdirs = []
                             for item in items:
-                                name = item.get("name", "")
-                                if item.get("is_dir"):
-                                    if not name.startswith("."):
+                                if item.get("fileType") == 2:
+                                    name = (item.get("folderName") or "").strip()
+                                    sub_fid = item.get("folderId")
+                                    if name and sub_fid is not None and not name.startswith("."):
                                         dir_has_subdirs = True
                                         sub = f"{curr_dir}/{name}" if curr_dir != "/" else f"/{name}"
-                                        new_subdirs.append((sub, depth + 1))
+                                        new_subdirs.append((sub, str(sub_fid), depth + 1))
                                 else:
+                                    name = (item.get("fileName") or "").strip()
+                                    file_id = item.get("fileId")
+                                    if not name or file_id is None:
+                                        continue
                                     sub = f"{curr_dir}/{name}" if curr_dir != "/" else f"/{name}"
-                                    if name.lower().endswith(book_exts):
+                                    if sync_all_files or name.lower().endswith(BOOK_EXTENSIONS):
                                         dir_book_count += 1
-                                        if not _put_result(("FILE", {"name": name, "full_path": sub, "size": item.get("size", 0), "dir_path": curr_dir})):
+                                        file_size_bytes = int(item.get("fileSize") or 0) * 1024
+                                        if not _put_result((
+                                            "FILE",
+                                            {
+                                                "name": name,
+                                                "full_path": sub,
+                                                "size": file_size_bytes,
+                                                "dir_path": curr_dir,
+                                                "file_id": str(file_id),
+                                            },
+                                        )):
                                             dir_scan_ok = False
                                             break
 
@@ -706,10 +992,12 @@ class AlistClient:
                                 dir_scan_ok = False
                                 break
 
-                            if page * per_page >= total or len(items) < per_page:
+                            total_page = int(data.get("totalPage") or 0)
+                            resp_offset = int(data.get("offset") or offset)
+                            if (total_page > 0 and resp_offset >= total_page) or (total_page == 0 and len(items) < limit):
                                 break
-                            page += 1
-                            time.sleep(0.02)
+                            offset += 1
+                            time.sleep(0.05)
 
                         if not was_skipped and not _should_stop():
                             _put_result(("DIR_DONE", curr_dir, dir_book_count, dir_has_subdirs, dir_scan_ok))
@@ -722,7 +1010,7 @@ class AlistClient:
                             except queue.Full:
                                 pass
 
-        worker_num = max(1, min(8, scan_concurrency))
+        worker_num = max(1, min(4, scan_concurrency))
         scanners = []
         for _ in range(worker_num):
             t = threading.Thread(target=_scanner_worker, daemon=True)
@@ -1299,7 +1587,7 @@ class FailedBooksRecorder:
             except Exception:
                 pass
 
-    def record(self, title: str, full_path: str, reason: str):
+    def record(self, title: str, full_path: str, reason: str, file_id: str = ""):
         with self._lock:
             if full_path in self._recorded_paths:
                 return
@@ -1316,6 +1604,8 @@ class FailedBooksRecorder:
                     "t": int(time.time()),
                     "time_str": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 }
+                if file_id:
+                    entry["file_id"] = str(file_id)
                 line = json.dumps(entry, ensure_ascii=False) + "\n"
                 with open(self.failed_path, "a", encoding="utf-8") as f:
                     f.write(line)
@@ -1429,28 +1719,61 @@ def write_github_step_summary(res: dict):
         pass
 
 
+def _create_source_client(
+    ilanzou_user: str = "",
+    ilanzou_pwd: str = "",
+    ilanzou_token: str = "",
+    ilanzou_uuid: str = "",
+    ilanzou_path: str = "/",
+    ilanzou_api: str = "https://api.ilanzou.com",
+):
+    """创建并校验蓝奏云优享版直连客户端"""
+    if not ((ilanzou_user and ilanzou_pwd) or ilanzou_token):
+        raise RuntimeError("未检测到蓝奏云优享版凭据，请配置账号密码 (ILANZOU_USERNAME + ILANZOU_PASSWORD)！")
+    client = ILanZouClient(
+        username=ilanzou_user,
+        password=ilanzou_pwd,
+        api_base=ilanzou_api,
+        token=ilanzou_token,
+        uuid=ilanzou_uuid,
+    )
+    token = client.get_token()
+    if not token:
+        raise RuntimeError("无法登录蓝奏云优享版，请确认账号密码或 appToken 是否正确！")
+    root = "/" + "/".join(p for p in (ilanzou_path or "/").split("/") if p)
+    return client, root
+
+
 def execute_sync(
     quark_cookie: str,
-    alist_url: str = "",
-    alist_pwd: str = "",
-    alist_path: str = "/蓝奏云优享版",
     parent_dir: str = "/蓝奏云收录",
     bucket_size: int = 3000,
     max_books: int = 20000,
     delay: float = 0.05,
-    concurrency: int = 8,
+    concurrency: int = 5,
     max_seconds: int = 18000,
-    full_scan: bool = False
+    full_scan: bool = False,
+    ilanzou_user: str = "",
+    ilanzou_pwd: str = "",
+    ilanzou_token: str = "",
+    ilanzou_uuid: str = "",
+    ilanzou_path: str = "/",
+    ilanzou_api: str = "https://api.ilanzou.com",
+    sync_all_files: bool = False,
 ):
     master_quark = QuarkClient()
     ok, nick = master_quark.check_login(quark_cookie)
     if not ok:
         raise RuntimeError(f"夸克登录校验失败: {nick}")
 
-    master_alist = AlistClient(url=alist_url, pwd=alist_pwd)
-    token = master_alist.get_token()
-    if not token:
-        raise RuntimeError(f"无法连接或登录 Alist ({master_alist.url})，请确认地址与密码是否正确！")
+    master_source, scan_root_path = _create_source_client(
+        ilanzou_user=ilanzou_user,
+        ilanzou_pwd=ilanzou_pwd,
+        ilanzou_token=ilanzou_token,
+        ilanzou_uuid=ilanzou_uuid,
+        ilanzou_path=ilanzou_path,
+        ilanzou_api=ilanzou_api,
+    )
 
     chk_mgr = SyncCheckpointManager(CHECKPOINT_FILE)
     chk_mgr.data["nickname"] = nick
@@ -1466,8 +1789,11 @@ def execute_sync(
 
     logger.info("==================================================")
     logger.info(f"启动多线程全速云端搬运: 网盘 [{nick}] (并发: {concurrency} 线程)")
-    logger.info(f"目标 Alist 服务: {alist_url} (目录: {alist_path})")
-    logger.info(f"【直通全量模式】零敏感词拦截、零书名去重，蓝奏云全量文件 100% 完整搬运！")
+    logger.info(f"蓝奏云优享版直连服务: {master_source.api_base} (目录: {scan_root_path})")
+    logger.info(
+        "【直通全量模式】零敏感词拦截、零书名去重"
+        + (" | 已开启全格式文件搬运 (含非标准后缀)" if sync_all_files else " | 搬运标准电子书/压缩包后缀")
+    )
     logger.info(f"历史断点已同步台账: 共 {len(synced_paths) or len(synced_titles)} 条 | 失败台账跳过: {len(failed_paths)} 条")
     logger.info(
         f"已归档可跳过末端目录: {len(raw_completed_dirs)} 个"
@@ -1510,7 +1836,7 @@ def execute_sync(
         flush_now = False
         with dir_lock:
             dir_scan_finished.add(dir_path)
-            if dir_pending_counts[dir_path] == 0:
+            if dir_pending_counts[dir_path] == 0 and dir_failed_counts[dir_path] == 0:
                 pending_completed_buffer.append(dir_path)
                 flush_now = len(pending_completed_buffer) >= 50
         if flush_now:
@@ -1525,9 +1851,8 @@ def execute_sync(
 
     def worker_loop(worker_id: int):
         nonlocal success_cnt, fail_cnt, consecutive_fails
-        # 每个 Worker 拥有独立的 HTTP 会话，避免并发连接冲突
+        # 每个 Worker 拥有独立的 HTTP 会话，避免并发连接冲突；直连客户端内部使用线程安全凭据
         w_quark = QuarkClient()
-        w_alist = AlistClient(url=alist_url, pwd=alist_pwd)
 
         while not stop_event.is_set():
             try:
@@ -1539,11 +1864,11 @@ def execute_sync(
                 task_queue.task_done()
                 break
 
-            f_name, f_path, title, f_dir = task
+            f_name, f_path, title, f_dir, f_id = task
 
             try:
                 # 1. 内存流下载 (并发下载全速进行，网络 I/O 完全重叠)
-                content = w_alist.download_file(f_path)
+                content = master_source.download_file(f_path, file_id=f_id)
 
                 # 2. 线程安全获取当前分桶 FID
                 with bucket_lock:
@@ -1568,7 +1893,7 @@ def execute_sync(
                 with dir_lock:
                     if dir_pending_counts[f_dir] > 0:
                         dir_pending_counts[f_dir] -= 1
-                    if f_dir in dir_scan_finished and dir_pending_counts[f_dir] == 0:
+                    if f_dir in dir_scan_finished and dir_pending_counts[f_dir] == 0 and dir_failed_counts[f_dir] == 0:
                         pending_completed_buffer.append(f_dir)
                         flush_dir = len(pending_completed_buffer) >= 50
                 if flush_dir:
@@ -1608,26 +1933,20 @@ def execute_sync(
                     time.sleep(delay + random.uniform(0.01, 0.05))
 
             except Exception as ex:
-                flush_dir = False
                 with dir_lock:
                     if dir_pending_counts[f_dir] > 0:
                         dir_pending_counts[f_dir] -= 1
                     dir_failed_counts[f_dir] += 1
-                    if f_dir in dir_scan_finished and dir_pending_counts[f_dir] == 0:
-                        pending_completed_buffer.append(f_dir)
-                        flush_dir = len(pending_completed_buffer) >= 50
                 with stat_lock:
                     fail_cnt += 1
                     consecutive_fails += 1
                     logger.error(f"[线程{worker_id}] 搬运异常 《{title}》: {ex}")
-                    # 自动登记失败书籍台账，确保持久化留存（并同步跳过集合，避免本轮/下轮重复重试）
-                    failed_recorder.record(title, f_path, str(ex))
+                    # 自动登记失败书籍台账，确保持久化留存（含失败目录绝不标为已完成，供后续打捞）
+                    failed_recorder.record(title, f_path, str(ex), file_id=f_id)
                     failed_paths.add(f_path)
                     if consecutive_fails >= 25:
                         logger.error(f"连续失败 {consecutive_fails} 本，安全熔断退出等待下一轮接力。")
                         stop_event.set()
-                if flush_dir:
-                    _flush_completed_dirs(force=False)
                 time.sleep(1.0)
 
             finally:
@@ -1641,21 +1960,22 @@ def execute_sync(
         workers.append(t)
 
     # 生产者：基于网盘历史索引台账进行全量毫秒级精准增量去重
-    logger.info("开始扫描 Alist 文件列表并投递搬运队列...")
+    logger.info(f"开始扫描源网盘目录树 ({scan_root_path}) 并投递搬运队列...")
     is_all_files_exhausted = False
     sentinels_sent = False
     skipped_synced_count = 0
     skipped_failed_count = 0
     scanned_total_count = 0
-    scan_threads = min(6, max(2, concurrency // 2))
+    scan_threads = min(4, max(2, concurrency // 2))
 
     try:
-        for item in master_alist.list_files(
-            alist_path,
+        for item in master_source.list_files(
+            scan_root_path,
             completed_dirs=active_completed_dirs,
             on_dir_scanned=_on_dir_scanned,
             scan_concurrency=scan_threads,
-            stop_event=stop_event
+            stop_event=stop_event,
+            sync_all_files=sync_all_files,
         ):
             if stop_event.is_set():
                 break
@@ -1667,6 +1987,7 @@ def execute_sync(
             f_name = item["name"]
             f_path = item["full_path"]
             f_dir = item.get("dir_path") or os.path.dirname(f_path)
+            f_id = str(item.get("file_id") or "")
             title = clean_book_title(f_name)
             scanned_total_count += 1
 
@@ -1697,7 +2018,7 @@ def execute_sync(
             enqueued = False
             while not stop_event.is_set():
                 try:
-                    task_queue.put((f_name, f_path, title, f_dir), timeout=1.0)
+                    task_queue.put((f_name, f_path, title, f_dir, f_id), timeout=1.0)
                     enqueued = True
                     break
                 except queue.Full:
@@ -1724,7 +2045,7 @@ def execute_sync(
 
     except Exception as e:
         scan_had_error[0] = True
-        logger.error(f"扫描 Alist 列表异常: {e}")
+        logger.error(f"扫描源网盘列表异常: {e}")
     finally:
         # 无论何种原因退出扫描，确保通知所有 Worker 停工
         stop_event.set()
@@ -1764,8 +2085,7 @@ def execute_sync(
             if time.time() - start_time < max_seconds:
                 recovered_cnt, remaining_auto_cnt = auto_retry_failed_books(
                     quark_cookie=quark_cookie,
-                    alist_url=alist_url,
-                    alist_pwd=alist_pwd,
+                    master_source=master_source,
                     bucket_mgr=bucket_mgr,
                     idx_recorder=idx_recorder,
                     failed_recorder=failed_recorder,
@@ -1798,7 +2118,7 @@ def execute_sync(
             chk_mgr.record_success(chk_mgr.data.get("last_success_title", ""), last_saved_path[0], bucket_mgr, increment=remainder)
 
     b_state = bucket_mgr.export_state()
-    total_synced_now = len(synced_titles)
+    total_synced_now = len(synced_paths) if synced_paths else len(synced_titles)
     chk_mgr.data["bucket_state"] = b_state
     chk_mgr.data["total_synced_books"] = total_synced_now
     chk_mgr.save()
@@ -1847,12 +2167,11 @@ def execute_sync(
 
 def auto_retry_failed_books(
     quark_cookie: str,
-    alist_url: str,
-    alist_pwd: str,
-    bucket_mgr: QuarkBucketManager,
-    idx_recorder: IndexRecorder,
-    failed_recorder: FailedBooksRecorder,
-    chk_mgr: SyncCheckpointManager,
+    master_source: ILanZouClient = None,
+    bucket_mgr: QuarkBucketManager = None,
+    idx_recorder: IndexRecorder = None,
+    failed_recorder: FailedBooksRecorder = None,
+    chk_mgr: SyncCheckpointManager = None,
     delay: float = 0.1,
     concurrency: int = 4,
     start_time: float = None,
@@ -1883,7 +2202,6 @@ def auto_retry_failed_books(
 
     def _retry_worker(wid: int):
         w_quark = QuarkClient()
-        w_alist = AlistClient(url=alist_url, pwd=alist_pwd)
 
         while not stop_retry.is_set():
             if start_time is not None and (time.time() - start_time >= max_seconds):
@@ -1896,13 +2214,14 @@ def auto_retry_failed_books(
 
             title = item.get("title", "")
             f_path = item.get("path", "")
+            f_id = str(item.get("file_id") or "")
             f_name = os.path.basename(f_path) or f"{title}.txt"
             cur_retry = item.get("retry_count", 0) + 1
 
             try:
                 if delay > 0:
                     time.sleep(delay)
-                content = w_alist.download_file(f_path)
+                content = master_source.download_file(f_path, file_id=f_id)
                 with bucket_lock:
                     target_fid = bucket_mgr.get_or_create_bucket_fid(w_quark, quark_cookie)
                 fid = w_quark.upload_data(target_fid, f_name, content, quark_cookie)
@@ -1926,11 +2245,13 @@ def auto_retry_failed_books(
 
             except Exception as ex:
                 err_str = str(ex)
+                low_err = err_str.lower()
                 is_dead = (
-                    "object not found" in err_str.lower()
+                    "object not found" in low_err
                     or "404" in err_str
                     or "空内容(0字节)" in err_str
-                    or cur_retry >= 2
+                    or "文件不存在" in err_str
+                    or "未找到文件" in err_str
                 )
                 with state_lock:
                     processed_cnt[0] += 1
@@ -1944,7 +2265,7 @@ def auto_retry_failed_books(
                     if is_dead:
                         logger.warning(f"[统一打捞-{wid}] 确认为不可用资源/死链 (已归档不再自动重试): 《{title}》 - {err_str}")
                     else:
-                        logger.warning(f"[统一打捞-{wid}] 打捞仍未成功 (已标记完成本轮自动打捞): 《{title}》 - {err_str}")
+                        logger.warning(f"[统一打捞-{wid}] 打捞仍未成功 (已保留待人工补漏 retry_failed 重试): 《{title}》 - {err_str}")
             finally:
                 task_q.task_done()
 
@@ -1976,12 +2297,16 @@ def auto_retry_failed_books(
 
 def execute_retry_failed(
     quark_cookie: str,
-    alist_url: str = "",
-    alist_pwd: str = "",
     parent_dir: str = "/蓝奏云收录",
     bucket_size: int = 3000,
     delay: float = 0.1,
-    concurrency: int = 4
+    concurrency: int = 4,
+    ilanzou_user: str = "",
+    ilanzou_pwd: str = "",
+    ilanzou_token: str = "",
+    ilanzou_uuid: str = "",
+    ilanzou_path: str = "/",
+    ilanzou_api: str = "https://api.ilanzou.com",
 ):
     """专向补漏模式：针对 data/failed_books.jsonl 中的失败书籍进行二次重新打捞"""
     client = QuarkClient()
@@ -1989,10 +2314,14 @@ def execute_retry_failed(
     if not ok:
         raise RuntimeError(f"夸克登录校验失败: {nick}")
 
-    master_alist = AlistClient(url=alist_url, pwd=alist_pwd)
-    token = master_alist.get_token()
-    if not token:
-        raise RuntimeError(f"无法连接或登录 Alist ({master_alist.url})")
+    master_source, _ = _create_source_client(
+        ilanzou_user=ilanzou_user,
+        ilanzou_pwd=ilanzou_pwd,
+        ilanzou_token=ilanzou_token,
+        ilanzou_uuid=ilanzou_uuid,
+        ilanzou_path=ilanzou_path,
+        ilanzou_api=ilanzou_api,
+    )
 
     failed_recorder = FailedBooksRecorder(FAILED_FILE)
     failed_items = failed_recorder.load_all()
@@ -2007,7 +2336,7 @@ def execute_retry_failed(
     logger.info("==================================================")
     logger.info(f"启动专向补漏模式: 网盘 [{nick}]")
     logger.info(f"待补漏书籍总数: {len(failed_items)} 本")
-    logger.info(f"目标 Alist 服务: {alist_url}")
+    logger.info(f"蓝奏云优享版直连服务: {master_source.api_base}")
     logger.info("==================================================")
 
     recovered_paths = set()
@@ -2026,7 +2355,6 @@ def execute_retry_failed(
     def retry_worker(wid: int):
         nonlocal recovered_cnt, still_failed_cnt
         w_quark = QuarkClient()
-        w_alist = AlistClient(url=alist_url, pwd=alist_pwd)
 
         while not stop_event.is_set():
             try:
@@ -2036,10 +2364,11 @@ def execute_retry_failed(
 
             title = item.get("title", "")
             f_path = item.get("path", "")
+            f_id = str(item.get("file_id") or "")
             f_name = os.path.basename(f_path) or f"{title}.txt"
 
             try:
-                content = w_alist.download_file(f_path)
+                content = master_source.download_file(f_path, file_id=f_id)
                 with bucket_lock:
                     target_fid = bucket_mgr.get_or_create_bucket_fid(w_quark, quark_cookie)
                 fid = w_quark.upload_data(target_fid, f_name, content, quark_cookie)
@@ -2096,16 +2425,21 @@ def execute_retry_failed(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="独立多线程全速蓝奏云到夸克网盘云端搬运工具")
+    parser = argparse.ArgumentParser(description="独立多线程全速蓝奏云优享版直连到夸克网盘云端搬运工具")
     parser.add_argument("--cookie", type=str, default="", help="夸克 Cookie")
-    parser.add_argument("--alist-url", type=str, default="", help="Alist 地址")
-    parser.add_argument("--alist-pwd", type=str, default="", help="Alist 密码")
+    parser.add_argument("--ilanzou-user", type=str, default="", help="蓝奏云优享版账号(手机号)")
+    parser.add_argument("--ilanzou-pwd", type=str, default="", help="蓝奏云优享版登录密码")
+    parser.add_argument("--ilanzou-token", type=str, default="", help="蓝奏云优享版 appToken (可选)")
+    parser.add_argument("--ilanzou-uuid", type=str, default="", help="蓝奏云优享版 uuid (可选)")
+    parser.add_argument("--ilanzou-path", type=str, default="", help="蓝奏云优享版起始目录 (默认 /)")
+    parser.add_argument("--ilanzou-api", type=str, default="", help="蓝奏云优享版 API 域名 (默认 https://api.ilanzou.com)")
     parser.add_argument("--max-books", type=int, default=20000, help="单批次本数上限")
     parser.add_argument("--delay", type=float, default=0.05, help="线程错峰微延时")
-    parser.add_argument("--concurrency", type=int, default=8, help="并发下载线程数 (默认 8)")
+    parser.add_argument("--concurrency", type=int, default=5, help="并发下载线程数 (默认 5)")
     parser.add_argument("--max-seconds", type=int, default=18000, help="单批次最大安全运行时长(秒)，默认 18000 秒(5小时)")
     parser.add_argument("--retry-failed", action="store_true", help="专向补漏模式 (对历史失败书籍二次打捞)")
     parser.add_argument("--full-scan", action="store_true", help="强制全量巡检 (忽略已完结目录缓存，重扫全部目录查漏)")
+    parser.add_argument("--all-files", action="store_true", help="搬运全部格式文件 (不限制仅电子书/压缩包扩展名)")
     parser.add_argument("--compact-index", action="store_true", help="一键深度整理并重压缩所有历史索引分卷 (合卷瘦身)")
     args = parser.parse_args()
 
@@ -2130,47 +2464,56 @@ def main():
     if not cookie:
         cookie = DEFAULT_QUARK_COOKIE.strip()
 
-    env_url = (os.environ.get("ALIST_URL") or "").strip()
-    alist_url = args.alist_url or env_url or DEFAULT_ALIST_URL
-    env_pwd = (os.environ.get("ALIST_PWD") or "").strip()
-    alist_pwd = args.alist_pwd or env_pwd or DEFAULT_ALIST_PWD
+    ilanzou_user = (args.ilanzou_user or os.environ.get("ILANZOU_USERNAME") or "").strip()
+    ilanzou_pwd = (args.ilanzou_pwd or os.environ.get("ILANZOU_PASSWORD") or "").strip()
+    ilanzou_token = (args.ilanzou_token or os.environ.get("ILANZOU_TOKEN") or "").strip()
+    ilanzou_uuid = (args.ilanzou_uuid or os.environ.get("ILANZOU_UUID") or "").strip()
+    ilanzou_path = (args.ilanzou_path or os.environ.get("ILANZOU_ROOT_PATH") or "/").strip() or "/"
+    ilanzou_api = (args.ilanzou_api or os.environ.get("ILANZOU_API_BASE") or "https://api.ilanzou.com").strip()
+
     env_threads = os.environ.get("CONCURRENCY")
     concurrency = int(env_threads) if (env_threads and env_threads.isdigit()) else args.concurrency
     env_sec = os.environ.get("MAX_SECONDS")
     max_seconds = int(env_sec) if (env_sec and env_sec.isdigit()) else args.max_seconds
     is_retry = args.retry_failed or (os.environ.get("RETRY_FAILED") in ["1", "true", "True"])
     is_full_scan = args.full_scan or (os.environ.get("FULL_SCAN") in ["1", "true", "True"])
+    is_all_files = args.all_files or (os.environ.get("SYNC_ALL_FILES") in ["1", "true", "True"])
 
     if not cookie:
         logger.error("未检测到有效的夸克网盘 Cookie！可通过环境变量 QUARK_COOKIE、本地 cookie.txt 或参数 --cookie 传入。")
         sys.exit(1)
 
-    if not alist_url:
-        logger.error("未检测到有效的 Alist 服务地址！可通过环境变量 ALIST_URL 或参数 --alist-url 传入。")
-        sys.exit(1)
-
-    if not alist_pwd:
-        logger.error("未检测到有效的 Alist 访问密码！可通过环境变量 ALIST_PWD 或参数 --alist-pwd 传入。")
+    if not ((ilanzou_user and ilanzou_pwd) or ilanzou_token):
+        logger.error("未检测到蓝奏云优享版凭据！请配置环境变量 ILANZOU_USERNAME 与 ILANZOU_PASSWORD。")
         sys.exit(1)
 
     if is_retry:
         execute_retry_failed(
             quark_cookie=cookie,
-            alist_url=alist_url,
-            alist_pwd=alist_pwd,
             delay=args.delay,
-            concurrency=min(4, concurrency)
+            concurrency=min(4, concurrency),
+            ilanzou_user=ilanzou_user,
+            ilanzou_pwd=ilanzou_pwd,
+            ilanzou_token=ilanzou_token,
+            ilanzou_uuid=ilanzou_uuid,
+            ilanzou_path=ilanzou_path,
+            ilanzou_api=ilanzou_api,
         )
     else:
         execute_sync(
             quark_cookie=cookie,
-            alist_url=alist_url,
-            alist_pwd=alist_pwd,
             max_books=args.max_books,
             delay=args.delay,
             concurrency=concurrency,
             max_seconds=max_seconds,
-            full_scan=is_full_scan
+            full_scan=is_full_scan,
+            ilanzou_user=ilanzou_user,
+            ilanzou_pwd=ilanzou_pwd,
+            ilanzou_token=ilanzou_token,
+            ilanzou_uuid=ilanzou_uuid,
+            ilanzou_path=ilanzou_path,
+            ilanzou_api=ilanzou_api,
+            sync_all_files=is_all_files,
         )
 
 
