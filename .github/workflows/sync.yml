@@ -1,16 +1,16 @@
-name: 蓝奏云小说高速搬运至夸克网盘
+name: 蓝奏云优享版直连高速搬运至夸克网盘
 
 on:
   workflow_dispatch:
     inputs:
       max_books:
-        description: "本次同步小说本数上限 (默认 50000 本)"
+        description: "本次同步小说本数上限 (默认 60000 本)"
         required: false
         default: "60000"
       concurrency:
-        description: "并发下载线程数 (建议 8-16 线程)"
+        description: "并发下载线程数 (蓝奏云直连建议 4-6 线程)"
         required: false
-        default: "16"
+        default: "10"
       delay:
         description: "线程错峰微延时 (秒，默认 0.05)"
         required: false
@@ -19,6 +19,14 @@ on:
         description: "最大运行时长 (秒，默认 18000 秒即 5 小时)"
         required: false
         default: "18000"
+      ilanzou_root_path:
+        description: "蓝奏云优享版起始同步目录 (默认 / 即全部目录，如 /小说)"
+        required: false
+        default: "/"
+      sync_all_files:
+        description: "是否搬运全部格式文件 (勾选则不限制仅搬运电子书/压缩包后缀)"
+        type: boolean
+        default: false
       retry_failed:
         description: "是否为专向补漏模式 (重新打捞历史失败书籍)"
         type: boolean
@@ -31,12 +39,12 @@ on:
         description: "临时覆盖夸克 Cookie (留空则默认读取 Secrets.QUARK_COOKIE)"
         required: false
         default: ""
-      custom_alist_url:
-        description: "临时覆盖 Alist 地址 (留空则默认读取 Secrets.ALIST_URL)"
+      custom_ilanzou_user:
+        description: "临时覆盖蓝奏云优享版手机号 (留空则默认读取 Secrets.ILANZOU_USERNAME)"
         required: false
         default: ""
-      custom_alist_pwd:
-        description: "临时覆盖 Alist 密码 (留空则默认读取 Secrets.ALIST_PWD)"
+      custom_ilanzou_pwd:
+        description: "临时覆盖蓝奏云优享版密码 (留空则默认读取 Secrets.ILANZOU_PASSWORD)"
         required: false
         default: ""
 
@@ -75,20 +83,26 @@ jobs:
         env:
           INPUT_COOKIE: ${{ inputs.custom_cookie }}
           SECRET_COOKIE: ${{ secrets.QUARK_COOKIE }}
-          INPUT_ALIST_URL: ${{ inputs.custom_alist_url }}
-          SECRET_ALIST_URL: ${{ secrets.ALIST_URL }}
-          INPUT_ALIST_PWD: ${{ inputs.custom_alist_pwd }}
-          SECRET_ALIST_PWD: ${{ secrets.ALIST_PWD }}
+          INPUT_ILANZOU_USER: ${{ inputs.custom_ilanzou_user }}
+          SECRET_ILANZOU_USER: ${{ secrets.ILANZOU_USERNAME }}
+          INPUT_ILANZOU_PWD: ${{ inputs.custom_ilanzou_pwd }}
+          SECRET_ILANZOU_PWD: ${{ secrets.ILANZOU_PASSWORD }}
+          SECRET_ILANZOU_TOKEN: ${{ secrets.ILANZOU_TOKEN }}
+          SECRET_ILANZOU_UUID: ${{ secrets.ILANZOU_UUID }}
+          ILANZOU_ROOT_PATH: ${{ inputs.ilanzou_root_path || '/' }}
           CONCURRENCY: ${{ inputs.concurrency }}
           MAX_SECONDS: ${{ inputs.max_seconds }}
           RETRY_FAILED: ${{ inputs.retry_failed }}
           FULL_SCAN: ${{ inputs.full_scan }}
+          SYNC_ALL_FILES: ${{ inputs.sync_all_files }}
           GITHUB_ACTIONS: "true"
         run: |
           # 优先读取界面临时输入，默认读取仓库加密 Secrets
           export QUARK_COOKIE="${INPUT_COOKIE:-$SECRET_COOKIE}"
-          export ALIST_URL="${INPUT_ALIST_URL:-$SECRET_ALIST_URL}"
-          export ALIST_PWD="${INPUT_ALIST_PWD:-$SECRET_ALIST_PWD}"
+          export ILANZOU_USERNAME="${INPUT_ILANZOU_USER:-$SECRET_ILANZOU_USER}"
+          export ILANZOU_PASSWORD="${INPUT_ILANZOU_PWD:-$SECRET_ILANZOU_PWD}"
+          export ILANZOU_TOKEN="${SECRET_ILANZOU_TOKEN}"
+          export ILANZOU_UUID="${SECRET_ILANZOU_UUID}"
 
           # 安全性校验：若未配置密钥则提示配置指引并阻断，绝不泄露明文
           if [ -z "$QUARK_COOKIE" ]; then
@@ -99,15 +113,17 @@ jobs:
             exit 1
           fi
 
-          if [ -z "$ALIST_URL" ] || [ -z "$ALIST_PWD" ]; then
+          if { [ -z "$ILANZOU_USERNAME" ] || [ -z "$ILANZOU_PASSWORD" ]; } && [ -z "$ILANZOU_TOKEN" ]; then
             echo "=========================================================="
-            echo "错误: 未检测到 Alist 连接凭据！"
+            echo "错误: 未检测到蓝奏云优享版连接凭据！"
             echo "请在仓库 Settings -> Secrets and variables -> Actions 中添加:"
-            echo "  - ALIST_URL (Alist 服务地址，如 http://xxx:5244)"
-            echo "  - ALIST_PWD (Alist 访问密码)"
+            echo "  - ILANZOU_USERNAME (蓝奏云优享版登录手机号)"
+            echo "  - ILANZOU_PASSWORD (蓝奏云优享版登录密码)"
             echo "=========================================================="
             exit 1
           fi
+
+          echo "【同步源模式】蓝奏云优享版原生直连模式 (起始目录: ${ILANZOU_ROOT_PATH})"
 
           EXTRA_ARGS=""
           if [ "${{ inputs.retry_failed }}" = "true" ]; then
@@ -120,6 +136,10 @@ jobs:
             else
               echo "【运行模式】标准断点全速同步模式"
             fi
+            if [ "${{ inputs.sync_all_files }}" = "true" ]; then
+              EXTRA_ARGS="$EXTRA_ARGS --all-files"
+              echo "【文件范围】已开启全格式搬运 (包含所有扩展名)"
+            fi
           fi
 
           python standalone_sync.py \
@@ -127,6 +147,7 @@ jobs:
             --delay "${{ inputs.delay }}" \
             --concurrency "${{ inputs.concurrency }}" \
             --max-seconds "${{ inputs.max_seconds }}" \
+            --ilanzou-path "${ILANZOU_ROOT_PATH}" \
             $EXTRA_ARGS
 
       - name: 自动持久化断点状态与同步索引回仓库
@@ -152,15 +173,23 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.SYNC_PAT || secrets.WORKFLOW_PAT || secrets.GH_PAT || secrets.GITHUB_TOKEN }}
           IN_MAX_BOOKS: ${{ inputs.max_books || '20000' }}
-          IN_CONCURRENCY: ${{ inputs.concurrency || '10' }}
+          IN_CONCURRENCY: ${{ inputs.concurrency || '5' }}
           IN_DELAY: ${{ inputs.delay || '0.05' }}
           IN_MAX_SECONDS: ${{ inputs.max_seconds || '18000' }}
+          IN_ROOT_PATH: ${{ inputs.ilanzou_root_path || '/' }}
+          IN_SYNC_ALL_FILES: ${{ inputs.sync_all_files }}
         run: |
           echo "=========================================================="
           echo "本批次顺利收工并已保存断点，检测到蓝奏云仍有未搬运书籍！"
           echo "正在自动拉起下一轮任务继续全速搬运..."
           echo "=========================================================="
-          if gh workflow run sync.yml --repo "${GITHUB_REPOSITORY}" -f max_books="${IN_MAX_BOOKS}" -f concurrency="${IN_CONCURRENCY}" -f delay="${IN_DELAY}" -f max_seconds="${IN_MAX_SECONDS}"; then
+          if gh workflow run sync.yml --repo "${GITHUB_REPOSITORY}" \
+            -f max_books="${IN_MAX_BOOKS}" \
+            -f concurrency="${IN_CONCURRENCY}" \
+            -f delay="${IN_DELAY}" \
+            -f max_seconds="${IN_MAX_SECONDS}" \
+            -f ilanzou_root_path="${IN_ROOT_PATH}" \
+            -f sync_all_files="${IN_SYNC_ALL_FILES}"; then
             echo "下一轮接力任务已成功拉起！"
           else
             echo "=========================================================="
