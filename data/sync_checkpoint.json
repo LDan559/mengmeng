@@ -1,8 +1,8 @@
 {
   "status": "RUNNING",
   "nickname": "勇敢正直的熊猫",
-  "last_success_title": "呼吸丿回忆",
-  "last_success_path": "/小说/搜索/资源/狼行成双.txt",
+  "last_success_title": "你好，训练师⊙太阳帝国贱民",
+  "last_success_path": "/小说/搜索/资源库/男神系统：开局八十亿.txt",
   "completed_dirs": [
     "/小说/文库2/防失联【公众号：又又云享】禁买卖",
     "/小说/文库2/【日汇】20261113",
@@ -114,15 +114,21 @@
     "/小说/搜索/1.13上传文件",
     "/小说/搜索/1.9上传文件",
     "/小说/搜索/嘀嘀",
-    "/小说/搜索/1.8上传文件"
+    "/小说/搜索/1.8上传文件",
+    "/小说/搜索/2025.01(连载htfw）",
+    "/小说/搜索/收录小说",
+    "/小说/搜索/66",
+    "/小说/搜索/搜书文件夹",
+    "/小说/搜索/抖音推文-知乎故事会等",
+    "/小说/搜索/知乎短篇"
   ],
-  "total_synced_books": 334379,
+  "total_synced_books": 393651,
   "bucket_state": {
     "parent_dir": "/蓝奏云收录",
     "level1_idx": 2,
-    "level2_idx": 14,
-    "current_file_count": 105,
-    "current_folder_fid": "618c342261cf411495d3b7b8ef738eea",
+    "level2_idx": 34,
+    "current_file_count": 91,
+    "current_folder_fid": "98e674460d2c45c2a3edbc9b05c35362",
     "parent_fid": "bfc76dc8db5949d59637e859b9cc9b80",
     "level1_fid": "909830625bad41a39d864c0314d74dfe"
   }
