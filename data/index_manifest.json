@@ -2,8 +2,9 @@
   "version": 1,
   "parts": [
     "synced_index_001.jsonl.gz",
-    "synced_index_002.jsonl.gz"
+    "synced_index_002.jsonl.gz",
+    "synced_index_003.jsonl.gz"
   ],
-  "part_count": 2,
-  "updated_at": 1796920882
+  "part_count": 3,
+  "updated_at": 1796938921
 }
