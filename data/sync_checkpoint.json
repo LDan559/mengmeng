@@ -1,8 +1,8 @@
 {
   "status": "RUNNING",
   "nickname": "勇敢正直的熊猫",
-  "last_success_title": "（NP）《美人挨肏记（中短篇合集，BDSM）》作者：莉莉丝--更新至78",
-  "last_success_path": "/小说/搜索/资源/1/（NP）《美人取精》作者：风吹杨柳--【完结】  .txt",
+  "last_success_title": "《路人》（上）by易人北",
+  "last_success_path": "/小说/搜索/资源/ぃ__临时分享/《回天》作者：犹大的烟.txt",
   "completed_dirs": [
     "/小说/文库2/防失联【公众号：又又云享】禁买卖",
     "/小说/文库2/【日汇】20261113",
@@ -1654,15 +1654,20 @@
     "/小说/搜索/1月10号/言情合集138本",
     "/小说/搜索/1月10号/耽美小说合集122本",
     "/小说/搜索/资源/故事会、最右",
-    "/小说/搜索/资源/bjqcpy解压密码"
+    "/小说/搜索/资源/bjqcpy解压密码",
+    "/小说/搜索/1月20号/言情92本合集",
+    "/小说/搜索/资源/【BL】补车",
+    "/小说/搜索/资源/小说汇总",
+    "/小说/搜索/资源/BL类型",
+    "/小说/搜索/资源/古早文包1000本（2001-2011）"
   ],
-  "total_synced_books": 1029878,
+  "total_synced_books": 1081924,
   "bucket_state": {
     "parent_dir": "/蓝奏云收录",
     "level1_idx": 4,
-    "level2_idx": 48,
-    "current_file_count": 1515,
-    "current_folder_fid": "ec139217bdff44d7bc63a98620915e7a",
+    "level2_idx": 66,
+    "current_file_count": 241,
+    "current_folder_fid": "bded3765c0e64fb6b936ca0ccd6eef90",
     "parent_fid": "bfc76dc8db5949d59637e859b9cc9b80",
     "level1_fid": "ee9482a3e3b4437c9996c49ec1d0a088"
   }
